@@ -139,6 +139,9 @@ static int get_target_size(struct render_backend *ctx, mpv_render_param *params,
 {
     struct priv *p = ctx->priv;
 
+    if (gpu_ctx_is_failed(p->gpu_ctx))
+        return MPV_ERROR_GENERIC;
+
     struct ra_tex *tex;
     int err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
@@ -154,6 +157,20 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     struct priv *p = ctx->priv;
     struct ra *ra = p->context->ra_ctx->ra;
     pl_gpu gpu = p->gpu_ctx->gpu;
+
+    if (gpu_ctx_is_failed(p->gpu_ctx))
+        return MPV_ERROR_GENERIC;
+
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        return MPV_ERROR_GENERIC;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+        return MPV_ERROR_GENERIC;
+    }
 
     struct ra_tex *tex;
     int err = p->context->fns->wrap_fbo(p->context, params, &tex);
@@ -187,8 +204,7 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     struct mp_image_params target_params;
     bool ok = mppl_video_render_frame(p->renderer, frame, &target, depth, NULL,
                                       &target_params);
-    enum gpu_recover_result res =
-        gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
+    res = gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
     if (res == GPU_RECOVER_NONE && !ok)
         res = gpu_ctx_recover(p->gpu_ctx, "rendering a frame");
 

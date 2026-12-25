@@ -76,6 +76,21 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     if (gpu_ctx_is_failed(p->context))
         return VO_FALSE;
+
+    // Reconcile pending recovery state before touching the renderer or hwdec
+    // state from the failed generation.
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->context, "rendering a frame");
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        vo->want_redraw = true;
+        return VO_FALSE;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+        return VO_FALSE;
+    }
+
     pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
     if (!plsw)
         return VO_FALSE;
@@ -102,13 +117,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
     if (!should_draw || !pl_swapchain_start_frame(plsw, &swframe)) {
         mppl_video_skip_frame(p->renderer, frame);
-        enum gpu_recover_result res =
-            gpu_ctx_take_recovery(p->context, "starting a frame");
+        res = gpu_ctx_take_recovery(p->context, "starting a frame");
         if (res == GPU_RECOVER_RECOVERED) {
             mppl_video_recover(p->renderer);
             p->gpu_reset_done = true;
             vo->want_redraw = true;
-        } else if (res == GPU_RECOVER_FAILED) {
+        } else {
             p->gpu_reset_done = false;
         }
         return VO_FALSE;
@@ -239,6 +253,9 @@ static struct mp_image *get_image_ts(struct vo *vo, int imgfmt, int w, int h,
     return get_image(vo, imgfmt, w, h, stride_align, flags);
 }
 
+static bool check_gpu_recovery(struct priv *p, struct vo *vo,
+                               const char *reason);
+
 static void resize(struct vo *vo)
 {
     struct priv *p = vo->priv;
@@ -265,6 +282,8 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     mp_mutex_lock(&vo->params_mutex);
     vo->target_params = NULL;
     mp_mutex_unlock(&vo->params_mutex);
+    if (!check_gpu_recovery(p, vo, "reconfiguring video output"))
+        return -1;
     return 0;
 }
 
@@ -310,24 +329,28 @@ static int control(struct vo *vo, uint32_t request, void *data)
 {
     struct priv *p = vo->priv;
 
-    if (request != VOCTRL_SCREENSHOT &&
-        !check_gpu_recovery(p, vo, "handling a control request"))
-        return VO_ERROR;
-
     switch (request) {
     case VOCTRL_SET_PANSCAN:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         resize(vo);
         return VO_TRUE;
     case VOCTRL_PAUSE:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         if (mppl_video_showing_interpolated_frame(p->renderer))
             vo->want_redraw = true;
         mppl_video_set_paused(p->renderer, true);
         return VO_TRUE;
     case VOCTRL_RESUME:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         mppl_video_set_paused(p->renderer, false);
         return VO_TRUE;
 
     case VOCTRL_UPDATE_RENDER_OPTS: {
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         mppl_video_reload_options(p->renderer);
         mppl_video_configure_queue(p->renderer, vo);
 
@@ -349,15 +372,20 @@ static int control(struct vo *vo, uint32_t request, void *data)
     }
 
     case VOCTRL_RESET:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         mppl_video_reset(p->renderer);
         return VO_TRUE;
 
     case VOCTRL_PERFORMANCE_DATA:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         mppl_video_perfdata(p->renderer, data);
         return true;
 
     case VOCTRL_SCREENSHOT: {
         struct voctrl_screenshot *args = data;
+        args->res = NULL;
         enum gpu_recover_result res =
             gpu_ctx_take_recovery(p->context, "taking a screenshot");
         if (res == GPU_RECOVER_FAILED)
@@ -389,9 +417,13 @@ static int control(struct vo *vo, uint32_t request, void *data)
     }
 
     case VOCTRL_EXTERNAL_RESIZE:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         return reconfig(vo, NULL) < 0 ? VO_ERROR : VO_TRUE;
 
     case VOCTRL_LOAD_HWDEC_API:
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         mppl_video_load_hwdecs(p->renderer, vo->hwdec_devs, data);
         return true;
     }
