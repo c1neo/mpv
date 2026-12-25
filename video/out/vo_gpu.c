@@ -204,14 +204,12 @@ static int control(struct vo *vo, uint32_t request, void *data)
         request_hwdec_api(vo, data);
         return true;
     case VOCTRL_UPDATE_RENDER_OPTS: {
-        struct ra_ctx_opts *ctx_opts = mp_get_config_group(vo, vo->global, &ra_ctx_conf);
-        update_ra_ctx_options(vo, ctx_opts);
+        update_ra_ctx_options(vo, &p->ctx->opts);
         gl_video_configure_queue(p->renderer, vo);
         get_and_update_icc_profile(p);
         if (p->ctx->fns->update_render_opts)
             p->ctx->fns->update_render_opts(p->ctx);
         vo->want_redraw = true;
-        talloc_free(ctx_opts);
         return true;
     }
     case VOCTRL_RESET:

@@ -246,8 +246,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         p->ra_ctx->opts.want_alpha = mppl_video_want_alpha(p->renderer);
         if (p->ra_ctx->fns->update_render_opts)
             p->ra_ctx->fns->update_render_opts(p->ra_ctx);
-        if (!gpu_ctx_get_swapchain(p->context))
-            return VO_ERROR;
+        bool ok = gpu_ctx_get_swapchain(p->context);
         vo->want_redraw = true;
 
         // Also re-query the auto profile, in case `update_render_options`
@@ -256,7 +255,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         int events = 0;
         update_auto_profile(p, &events);
         vo_event(vo, events);
-        return VO_TRUE;
+        return ok ? VO_TRUE : VO_ERROR;
     }
 
     case VOCTRL_RESET:

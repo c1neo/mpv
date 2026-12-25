@@ -693,21 +693,22 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
 {
     struct metal_priv *p = ctx->priv;
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
+    bool ok = true;
 
     if (request == VOCTRL_CHECK_EVENTS && !mac_metal_apply_config(ctx))
-        return VO_ERROR;
+        ok = false;
 
     if (*events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED)) {
         if (!mac_metal_update_display(ctx))
-            return VO_ERROR;
+            ok = false;
     }
 
     if (*events & VO_EVENT_RESIZE) {
         if (!resize(ctx))
-            return VO_ERROR;
+            ok = false;
     }
 
-    return ret;
+    return ok ? ret : VO_ERROR;
 }
 
 static void mac_metal_update_render_opts(struct ra_ctx *ctx)
