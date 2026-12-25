@@ -8071,12 +8071,15 @@ them.
     automatically if compute shaders and SSBOs are supported.
 
 ``--allow-delayed-peak-detect``
-    When using ``--hdr-compute-peak``, allow delaying the detected peak by a
-    frame when beneficial for performance. In particular, this is required to
-    avoid an unnecessary FBO indirection when no advanced rendering is required
-    otherwise. Has no effect if there already is an indirect pass, such as when
-    advanced scaling is enabled. Defaults to no. (Only affects
-    ``--vo=gpu-next``, note that ``--vo=gpu`` always delays the peak.)
+    When using ``--hdr-compute-peak``, allow delaying the detected peak by one
+    or more frames when beneficial for performance. This can avoid a per-frame
+    host wait on GPU peak readback on backends that support non-blocking buffer
+    polling, at the cost of possible transient flicker on scene changes. In
+    particular, this is required to avoid an unnecessary FBO indirection when
+    no advanced rendering is required otherwise. Has no effect if there already
+    is an indirect pass, such as when advanced scaling is enabled. Defaults to
+    no. (Only affects ``--vo=gpu-next``, note that ``--vo=gpu`` always delays
+    the peak.)
 
 ``--hdr-peak-percentile=<0.0..100.0>``
     Which percentile of the input image brightness histogram to consider as the
