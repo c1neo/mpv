@@ -106,7 +106,8 @@ in the build environment. It will be statically linked with mpv. Example:
     git clone https://code.videolan.org/videolan/libplacebo.git --depth=1 --recursive subprojects/libplacebo
 
 For the Metal backend in this fork, use the `metal-whale` branch of
-[c1neo/libplacebo](https://github.com/c1neo/libplacebo) instead, and pass
+[c1neo/libplacebo](https://github.com/c1neo/libplacebo) instead; Metal
+requires libplacebo 7.422.0 or newer with Metal support. Pass
 `--force-fallback-for=libplacebo` to `meson setup` so that the subproject is
 used even if a system libplacebo is installed:
 

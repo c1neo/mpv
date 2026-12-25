@@ -27,7 +27,7 @@ libavutil = dependency('libavutil', version: '>= 58.29.100')
 libswresample = dependency('libswresample', version: '>= 4.12.100')
 libswscale = dependency('libswscale', version: '>= 7.5.100')
 
-libplacebo = dependency('libplacebo', version: '>=7.421.0',
+libplacebo = dependency('libplacebo', version: '>=7.387.0',
                 default_options: ['default_library=static', 'demos=false'])
 
 libass = dependency('libass', version: '>= 0.12.2')
@@ -1622,8 +1622,9 @@ metal_opt = get_option('metal').require(
     darwin and host_machine.cpu_family() == 'aarch64' and
     features['cocoa'] and features['swift'] and
     macos_sdk_version.version_compare('>= 14') and
+    libplacebo.version().version_compare('>= 7.422.0') and
     libplacebo.get_variable('pl_has_metal', default_value: '0') == '1',
-    error_message: 'Metal requires Apple Silicon, macOS 14+ SDK, Swift, and a Metal-capable libplacebo!',
+    error_message: 'Metal requires Apple Silicon, macOS 14+ SDK, Swift, and a Metal-capable libplacebo 7.422+!',
 )
 metal = dependency('appleframeworks', modules: ['Metal', 'Foundation'],
                    required: metal_opt)
