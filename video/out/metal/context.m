@@ -113,7 +113,7 @@ static bool mac_metal_init(struct ra_ctx *ctx)
     }
     mctx->gpu = mctx->metal->gpu;
 
-    p->vo_mac = [[MacCommon alloc] init:ctx->vo];
+    p->vo_mac = [[MacCommon alloc] init:ctx->vo explicitPacing:NO];
     if (!p->vo_mac)
         goto error;
 

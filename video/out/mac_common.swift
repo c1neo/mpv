@@ -20,19 +20,28 @@ import Cocoa
 class MacCommon: Common {
     @objc var layer: MetalLayer?
 
+    // When false (native Metal), the swapchain owns presentation pacing, so
+    // the display-link handler skips swapTime/timer work and no PreciseTimer
+    // thread is created. The display link still runs for currentFps() and
+    // feedback-mode timing.
+    let explicitPacing: Bool
+
     var presentation: Presentation?
     var timer: PreciseTimer?
     var swapTime: UInt64 = 0
     let swapLock: NSCondition = NSCondition()
 
-    @objc init(_ vo: UnsafeMutablePointer<vo>) {
+    @objc init(_ vo: UnsafeMutablePointer<vo>, explicitPacing: Bool) {
+        self.explicitPacing = explicitPacing
         let log = LogHelper(mp_log_new(vo, vo.pointee.log, "mac"))
         let option = OptionHelper(vo, vo.pointee.global)
         super.init(option, log)
         eventsLock.withLock { self.vo = vo }
         input = InputHelper(vo.pointee.input_ctx, option)
         presentation = Presentation(common: self)
-        timer = PreciseTimer(common: self)
+        if explicitPacing {
+            timer = PreciseTimer(common: self)
+        }
 
         DispatchQueue.main.sync {
             layer = MetalLayer(common: self)
@@ -79,14 +88,18 @@ class MacCommon: Common {
     @objc func uninit(_ vo: UnsafeMutablePointer<vo>) {
         window?.waitForAnimation()
 
-        timer?.terminate()
-
         DispatchQueue.main.sync {
+            // Stop display-link callbacks before terminating the timer so no
+            // callback can schedule another event after it is stopped.
+            stopDisplaylink()
             window?.delegate = nil
             window?.close()
 
             uninitCommon()
         }
+
+        timer?.terminate()
+        timer = nil
     }
 
     // Explicit CVDisplayLink/timer pacing. Only used by backends whose
@@ -133,15 +146,17 @@ class MacCommon: Common {
                                       _ inOutputTime: UnsafePointer<CVTimeStamp>,
                                       _ flagsIn: CVOptionFlags,
                                       _ flagsOut: UnsafeMutablePointer<CVOptionFlags>) -> CVReturn {
-        let signalSwap = {
-            self.swapLock.lock()
-            self.swapTime += 1
-            self.swapLock.signal()
-            self.swapLock.unlock()
-        }
+        let timerMode = option.mac.macos_render_timer
 
-        if option.mac.macos_render_timer > RENDER_TIMER_SYSTEM {
-            if let timer = self.timer, option.mac.macos_render_timer == RENDER_TIMER_PRECISE {
+        if explicitPacing && timerMode > RENDER_TIMER_SYSTEM {
+            let signalSwap = {
+                self.swapLock.lock()
+                self.swapTime += 1
+                self.swapLock.signal()
+                self.swapLock.unlock()
+            }
+
+            if let timer = self.timer, timerMode == RENDER_TIMER_PRECISE {
                 timer.scheduleAt(time: inOutputTime.pointee.hostTime, closure: signalSwap)
                 return kCVReturnSuccess
             }
@@ -150,7 +165,7 @@ class MacCommon: Common {
             return kCVReturnSuccess
         }
 
-        if option.mac.macos_render_timer == RENDER_TIMER_PRESENTATION_FEEDBACK {
+        if timerMode == RENDER_TIMER_PRESENTATION_FEEDBACK {
             presentation?.add(time: inOutputTime.pointee)
         }
 
@@ -159,12 +174,16 @@ class MacCommon: Common {
 
     override func startDisplayLink(_ vo: UnsafeMutablePointer<vo>) {
         super.startDisplayLink(vo)
-        timer?.updatePolicy(periodSeconds: 1 / currentFps())
+        if let timer = timer {
+            timer.updatePolicy(periodSeconds: 1 / currentFps())
+        }
     }
 
     override func updateDisplaylink() {
         super.updateDisplaylink()
-        timer?.updatePolicy(periodSeconds: 1 / currentFps())
+        if let timer = timer {
+            timer.updatePolicy(periodSeconds: 1 / currentFps())
+        }
     }
 
     override func updateICCProfile() {

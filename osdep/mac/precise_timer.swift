@@ -90,15 +90,31 @@ class PreciseTimer {
 
     func terminate() {
         condition.lock()
+        if !isRunning {
+            condition.unlock()
+            return
+        }
         isRunning = false
-        condition.signal()
+        condition.broadcast()
         condition.unlock()
+
         pthread_kill(thread, SIGALRM)
         pthread_join(thread, nil)
+
+        // Release queued closures after the thread stopped; scheduleAt()
+        // cannot append once isRunning is false.
+        condition.lock()
+        events.removeAll()
+        condition.unlock()
     }
 
     func scheduleAt(time: UInt64, closure: @escaping () -> Void) {
         condition.lock()
+        guard isRunning else {
+            condition.unlock()
+            return
+        }
+
         let firstEventTime = events.first?.time ?? 0
         let lastEventTime = events.last?.time ?? 0
         events.append(Timing(time: time, closure: closure))
@@ -108,11 +124,12 @@ class PreciseTimer {
         }
 
         condition.signal()
-        condition.unlock()
-
         if firstEventTime > time {
+            // Keep the kill under the lock so terminate() cannot join the
+            // thread before we signal it.
             pthread_kill(thread, SIGALRM)
         }
+        condition.unlock()
     }
 
     let threadSignal: @convention(c) (Int32) -> Void = { (_ sig: Int32) in }
@@ -126,15 +143,19 @@ class PreciseTimer {
     func entry() {
         signal(SIGALRM, threadSignal)
 
-        while isRunning {
+        while true {
             condition.lock()
-            while events.count == 0 && isRunning {
+            while events.isEmpty && isRunning {
                 condition.wait()
             }
 
-            if !isRunning { break }
+            if !isRunning {
+                condition.unlock()
+                break
+            }
 
             guard let event = events.first else {
+                condition.unlock()
                 continue
             }
             condition.unlock()
@@ -142,11 +163,14 @@ class PreciseTimer {
             mach_wait_until(event.time)
 
             condition.lock()
-            if events.first?.time == event.time && isRunning {
-                event.closure()
-                events.removeFirst()
+            if !isRunning || events.first?.time != event.time {
+                condition.unlock()
+                continue
             }
+            let closure = events.removeFirst().closure
+            // Run closures unlocked so scheduling cannot deadlock.
             condition.unlock()
+            closure()
         }
     }
 }

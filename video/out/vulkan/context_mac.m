@@ -77,7 +77,7 @@ static bool mac_vk_init(struct ra_ctx *ctx)
     if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
         goto error;
 
-    p->vo_mac = [[MacCommon alloc] init:ctx->vo];
+    p->vo_mac = [[MacCommon alloc] init:ctx->vo explicitPacing:YES];
     if (!p->vo_mac)
         goto error;
 
