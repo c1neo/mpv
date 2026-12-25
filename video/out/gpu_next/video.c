@@ -2068,6 +2068,9 @@ static bool metal_fx_composite(struct mppl_video *p, pl_tex video_tex,
     params.force_dither = base->force_dither;
     params.disable_dither_gamma_correction =
         base->disable_dither_gamma_correction;
+    // Auxiliary composite only; leave HDR peak detection state for the main
+    // render pass and subsequent frames.
+    params.preserve_peak_state = true;
 
     if (base->lut && base->lut_type == PL_LUT_CONVERSION) {
         // Conversion LUT output is already final; skip color mapping and ICC.
