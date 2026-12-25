@@ -1775,7 +1775,7 @@ static bool metal_fx_plan(struct mppl_video *p, struct mp_rect dst,
 
     int in_w = MPCLAMP((int) lround(out_w / scale), 1, out_w);
     int in_h = MPCLAMP((int) lround(out_h / scale), 1, out_h);
-    if (in_w == out_w && in_h == out_h)
+    if (in_w == out_w || in_h == out_h)
         return false;
 
     *plan = (struct metal_fx_plan) {
@@ -1787,16 +1787,32 @@ static bool metal_fx_plan(struct mppl_video *p, struct mp_rect dst,
     return true;
 }
 
-static void metal_fx_set_repr_bits(struct pl_color_repr *repr, pl_fmt fmt)
+static int metal_fx_format_bits(pl_fmt fmt)
 {
     int bits = 0;
     for (int i = 0; i < fmt->num_components; i++)
         bits = MPMAX(bits, fmt->component_depth[i]);
+    return bits;
+}
+
+static void metal_fx_set_repr_bits(struct pl_color_repr *repr, pl_fmt fmt)
+{
+    int bits = metal_fx_format_bits(fmt);
     if (bits > 0) {
         repr->bits.sample_depth = bits;
         repr->bits.color_depth = bits;
         repr->bits.bit_shift = 0;
     }
+}
+
+// The 8-bit fallback is only lossless enough for 8-bit SDR targets.
+static bool metal_fx_allow_bgra8(pl_fmt primary_fmt,
+                                 const struct pl_color_space *color)
+{
+    if (!primary_fmt || !color)
+        return false;
+    return metal_fx_format_bits(primary_fmt) <= 8 &&
+           !pl_color_space_is_hdr(color);
 }
 
 static struct pl_color_space metal_fx_target_color(
@@ -1807,8 +1823,6 @@ static struct pl_color_space metal_fx_target_color(
         return color;
     color.primaries = target->icc->containing_primaries;
     color.hdr = target->icc->csp.hdr;
-    if (target->icc->csp.transfer)
-        color.transfer = target->icc->csp.transfer;
     // Leave ICC encoding to the composite pass.
     color.transfer = PL_COLOR_TRC_LINEAR;
     return color;
@@ -1839,6 +1853,9 @@ static bool metal_fx_res_create(struct mppl_video *p, struct metal_fx_res *res,
         pl_fmt fmt = pl_find_named_fmt(p->gpu, fallbacks[i]);
         if (!fmt)
             continue;
+        if (!strcmp(fmt->name, "bgra8") &&
+            !metal_fx_allow_bgra8(primary_fmt, color))
+            continue;
         bool dup = false;
         for (int j = 0; j < num; j++)
             dup |= candidates[j] == fmt;
@@ -1852,6 +1869,9 @@ static bool metal_fx_res_create(struct mppl_video *p, struct metal_fx_res *res,
     struct pl_color_space csp = color ? *color : (struct pl_color_space){0};
     for (int i = 0; i < num; i++) {
         pl_fmt fmt = candidates[i];
+        if (!strcmp(fmt->name, "bgra8") &&
+            !metal_fx_allow_bgra8(primary_fmt, color))
+            continue;
         if ((fmt->caps & req) != req)
             continue;
         pl_metal_fx fx = pl_metal_fx_create(metal, pl_metal_fx_params(
@@ -2666,6 +2686,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
         pl_frames_infer(p->rr, &video_image, &video_target);
 
         pl_fmt fx_primary = pl_find_named_fmt(p->gpu, "rgba16hf");
+        if (!fx_primary)
+            fx_primary = fbo->params.format;
         if (metal_fx_res_create(p, &ss_fx, fx_plan.in_w, fx_plan.in_h,
                                 fx_plan.out_w, fx_plan.out_h, fx_primary,
                                 &video_target.color))
@@ -2969,6 +2991,7 @@ void mppl_video_recover(struct mppl_video *p)
         pl_tex_destroy(p->gpu, &p->sub_tex[i]);
     p->num_sub_tex = 0;
     p->osd_sync++;
+    p->is_interpolated = false;
 
 #if HAVE_METAL
     metal_fx_release(p);
