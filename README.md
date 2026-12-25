@@ -105,6 +105,16 @@ in the build environment. It will be statically linked with mpv. Example:
     mkdir -p subprojects
     git clone https://code.videolan.org/videolan/libplacebo.git --depth=1 --recursive subprojects/libplacebo
 
+For the Metal backend in this fork, use the `metal-whale` branch of
+[c1neo/libplacebo](https://github.com/c1neo/libplacebo) instead, and pass
+`--force-fallback-for=libplacebo` to `meson setup` so that the subproject is
+used even if a system libplacebo is installed:
+
+    mkdir -p subprojects
+    git clone https://github.com/c1neo/libplacebo.git \
+        --branch=metal-whale --depth=1 --recursive subprojects/libplacebo
+    meson setup build --force-fallback-for=libplacebo
+
 Essential dependencies (incomplete list):
 
 - gcc or clang
