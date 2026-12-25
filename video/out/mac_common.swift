@@ -133,6 +133,13 @@ class MacCommon: Common {
                needsInitialDraw
     }
 
+    @objc var displayID: UInt32 {
+        let screen = getCurrentScreen() ??
+                     getTargetScreen(forFullscreen: false) ??
+                     NSScreen.main
+        return screen?.displayID ?? 0
+    }
+
     @objc func update(alpha: Bool) {
         layer?.wantsAlpha = alpha
         DispatchQueue.main.sync {
@@ -192,6 +199,10 @@ class MacCommon: Common {
 
     override func windowDidResize() {
         flagEvents(VO_EVENT_RESIZE | VO_EVENT_EXPOSE)
+    }
+
+    override func windowDidChangeScreen() {
+        flagEvents(VO_EVENT_WIN_STATE)
     }
 
     override func windowDidChangeScreenProfile() {

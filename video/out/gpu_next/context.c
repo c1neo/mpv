@@ -195,6 +195,29 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
     return ctx->swapchain;
 }
 
+pl_swapchain gpu_ctx_get_swapchain(struct gpu_ctx *ctx)
+{
+#if HAVE_METAL
+    struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
+    if (mctx)
+        ctx->swapchain = mctx->swapchain;
+#endif
+    return ctx->swapchain;
+}
+
+void gpu_ctx_colorspace_hint(struct gpu_ctx *ctx,
+                             const struct pl_color_space *hint)
+{
+#if HAVE_METAL
+    struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
+    if (mctx) {
+        ra_metal_ctx_set_colorspace_hint(mctx, hint);
+        return;
+    }
+#endif
+    pl_swapchain_colorspace_hint(ctx->swapchain, hint);
+}
+
 struct gpu_ctx *gpu_ctx_create(struct mp_log *log, struct ra_ctx *ra_ctx, bool probing)
 {
     struct gpu_ctx *ctx = talloc_zero(NULL, struct gpu_ctx);

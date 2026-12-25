@@ -38,6 +38,9 @@ struct gpu_ctx {
 // The ra_ctx has to outlive the returned context.
 struct gpu_ctx *gpu_ctx_create(struct mp_log *log, struct ra_ctx *ra_ctx, bool probing);
 bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth);
+pl_swapchain gpu_ctx_get_swapchain(struct gpu_ctx *ctx);
+void gpu_ctx_colorspace_hint(struct gpu_ctx *ctx,
+                             const struct pl_color_space *hint);
 bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h);
 void gpu_ctx_swap_buffers(struct gpu_ctx *ctx);
 pl_tex gpu_ctx_wrap_ra_tex(pl_gpu gpu, struct ra *ra, struct ra_tex *ratex);

@@ -17,6 +17,7 @@
 
 #include "osdep/mac/compat.h"
 
+#include <dispatch/dispatch.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include "video/out/gpu/context.h"
@@ -37,6 +38,44 @@ struct priv {
     struct ra_tex proxy_tex;
 };
 
+static bool display_info_complete(const struct pl_metal_display_info *info)
+{
+    return info->wide_color != PL_METAL_DISPLAY_SUPPORT_UNKNOWN &&
+           info->hdr != PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+}
+
+struct probe_ctx {
+    MacCommon *vo_mac;
+    uint32_t display_id;
+    struct pl_metal_display_info info;
+    bool ok;
+};
+
+static void probe_display_main(void *arg)
+{
+    struct probe_ctx *ctx = arg;
+    ctx->display_id = [ctx->vo_mac displayID];
+    ctx->ok = pl_metal_probe_display(ctx->display_id, &ctx->info);
+}
+
+// HDR/EDR probing requires the main thread; dispatch there unless already on it.
+static bool mac_metal_probe_display(struct metal_priv *p, uint32_t *display_id,
+                                    struct pl_metal_display_info *info)
+{
+    struct probe_ctx ctx = {
+        .vo_mac = p->vo_mac,
+    };
+    if ([NSThread isMainThread]) {
+        probe_display_main(&ctx);
+    } else {
+        dispatch_sync_f(dispatch_get_main_queue(), &ctx, probe_display_main);
+    }
+    if (!ctx.ok || !display_info_complete(&ctx.info))
+        return false;
+    *display_id = ctx.display_id;
+    *info = ctx.info;
+    return true;
+}
 static void mac_metal_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
 {
     struct metal_priv *p = ctx->priv;
@@ -63,6 +102,81 @@ struct mpmetal_ctx *ra_metal_ctx_get(struct ra_ctx *ctx)
 }
 
 static const struct ra_swapchain_fns metal_swapchain;
+
+static pl_swapchain metal_create_swapchain(struct ra_ctx *ctx)
+{
+    struct metal_priv *p = ctx->priv;
+    struct mpmetal_ctx *mctx = &p->mctx;
+
+    struct pl_metal_swapchain_params params = *pl_metal_swapchain_params(
+        .layer = (__bridge void *) p->vo_mac.layer,
+        .swapchain_depth = ctx->vo->opts->swapchain_depth,
+        .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
+    );
+    if (display_info_complete(&mctx->display_info))
+        params.display_info = &mctx->display_info;
+    return pl_metal_create_swapchain(mctx->metal, &params);
+}
+
+static void metal_apply_colorspace_hint(struct mpmetal_ctx *mctx)
+{
+    pl_swapchain_colorspace_hint(mctx->swapchain,
+        mctx->hint_reset ? NULL : &mctx->last_hint);
+}
+
+void ra_metal_ctx_set_colorspace_hint(struct mpmetal_ctx *mctx,
+                                      const struct pl_color_space *hint)
+{
+    mctx->have_last_hint = true;
+    if (hint) {
+        mctx->last_hint = *hint;
+        mctx->hint_reset = false;
+    } else {
+        mctx->hint_reset = true;
+    }
+    metal_apply_colorspace_hint(mctx);
+}
+
+static void mac_metal_update_display(struct ra_ctx *ctx)
+{
+    struct metal_priv *p = ctx->priv;
+    struct mpmetal_ctx *mctx = &p->mctx;
+
+    uint32_t display_id = 0;
+    struct pl_metal_display_info display_info = {0};
+    if (!mac_metal_probe_display(p, &display_id, &display_info)) {
+        MP_VERBOSE(ctx, "Metal display probe incomplete, keeping previous "
+                   "capabilities\n");
+        return;
+    }
+
+    bool changed = display_info.wide_color != mctx->display_info.wide_color ||
+                   display_info.hdr != mctx->display_info.hdr;
+    if (mctx->display_id == display_id && !changed)
+        return;
+
+    uint32_t old_id = mctx->display_id;
+    struct pl_metal_display_info old_info = mctx->display_info;
+    mctx->display_id = display_id;
+    mctx->display_info = display_info;
+    if (!changed)
+        return;
+
+    pl_swapchain swapchain = metal_create_swapchain(ctx);
+    if (!swapchain) {
+        mctx->display_id = old_id;
+        mctx->display_info = old_info;
+        MP_ERR(ctx, "Failed recreating Metal swapchain after display change\n");
+        return;
+    }
+
+    pl_swapchain old = mctx->swapchain;
+    mctx->swapchain = swapchain;
+    pl_swapchain_destroy(&old);
+    if (mctx->have_last_hint)
+        metal_apply_colorspace_hint(mctx);
+    MP_VERBOSE(ctx, "Metal display capabilities changed, recreated swapchain\n");
+}
 
 static void mac_metal_cleanup(struct ra_ctx *ctx)
 {
@@ -137,12 +251,9 @@ static bool mac_metal_init(struct ra_ctx *ctx)
     sp->mctx = mctx;
     sp->params = params;
 
-    mctx->swapchain = pl_metal_create_swapchain(mctx->metal,
-        pl_metal_swapchain_params(
-            .layer = (__bridge void *) p->vo_mac.layer,
-            .swapchain_depth = ctx->vo->opts->swapchain_depth,
-            .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
-        ));
+    mac_metal_probe_display(p, &mctx->display_id, &mctx->display_info);
+
+    mctx->swapchain = metal_create_swapchain(ctx);
     if (!mctx->swapchain)
         goto error;
 
@@ -293,6 +404,9 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
 {
     struct metal_priv *p = ctx->priv;
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
+
+    if (*events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED))
+        mac_metal_update_display(ctx);
 
     if (*events & VO_EVENT_RESIZE) {
         if (!resize(ctx))

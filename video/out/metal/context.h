@@ -30,9 +30,20 @@ struct mpmetal_ctx {
     pl_metal metal;
     pl_gpu gpu; // points to metal->gpu for convenience
     pl_swapchain swapchain;
+    uint32_t display_id;
+    // Owned here so they stay valid for pl_metal_swapchain_params.display_info.
+    struct pl_metal_display_info display_info;
+    // Last colorspace hint applied to the swapchain, replayed on recreation.
+    struct pl_color_space last_hint;
+    bool have_last_hint;
+    bool hint_reset;
 };
 
 // May be called on a ra_ctx of any type.
 struct mpmetal_ctx *ra_metal_ctx_get(struct ra_ctx *ctx);
+
+// Remember and apply a colorspace hint, including NULL to reset it.
+void ra_metal_ctx_set_colorspace_hint(struct mpmetal_ctx *mctx,
+                                      const struct pl_color_space *hint);
 
 extern const struct ra_ctx_fns ra_ctx_metal;

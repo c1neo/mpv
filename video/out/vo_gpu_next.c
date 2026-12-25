@@ -36,7 +36,6 @@ struct priv {
     struct mp_log *log;
     struct ra_ctx *ra_ctx;
     struct gpu_ctx *context;
-    pl_swapchain sw;
     struct mppl_video *renderer;
     bool frame_pending;
     struct mp_image_params target_params;
@@ -61,7 +60,7 @@ static bool set_colorspace_hint(struct priv *p, struct pl_color_space *hint)
             return true;
         }
     }
-    pl_swapchain_colorspace_hint(p->sw, hint);
+    gpu_ctx_colorspace_hint(p->context, hint);
     return false;
 }
 
@@ -88,7 +87,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     struct pl_swapchain_frame swframe;
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
-    if (!should_draw || !pl_swapchain_start_frame(p->sw, &swframe)) {
+    pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
+    if (!should_draw || !pl_swapchain_start_frame(plsw, &swframe)) {
         mppl_video_skip_frame(p->renderer, frame);
         return VO_FALSE;
     }
@@ -124,7 +124,7 @@ static void flip_page(struct vo *vo)
     struct priv *p = vo->priv;
 
     if (p->frame_pending) {
-        if (!pl_swapchain_submit_frame(p->sw))
+        if (!pl_swapchain_submit_frame(gpu_ctx_get_swapchain(p->context)))
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
     }
@@ -311,7 +311,6 @@ static void uninit(struct vo *vo)
     hwdec_devices_set_loader(vo->hwdec_devs, NULL, NULL);
     hwdec_devices_destroy(vo->hwdec_devs);
 
-    p->sw = NULL;
     gpu_ctx_destroy(&p->context);
     ra_ctx_destroy(&p->ra_ctx);
 }
@@ -337,7 +336,6 @@ static int preinit(struct vo *vo)
         return -1;
     }
     p->log = vo->log;
-    p->sw = p->context->swapchain;
 
     p->renderer = mppl_video_init(vo->log, vo->global, p->context);
     mppl_video_set_osd_source(p->renderer, vo->osd);
