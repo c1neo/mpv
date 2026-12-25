@@ -30,6 +30,10 @@
 
 #include "config.h"
 
+#if HAVE_METAL
+#include <libplacebo/metal.h>
+#endif
+
 #include "video/out/gpu/hwdec.h"
 #include "video/out/placebo/ra_pl.h"
 #include "video/mp_image_pool.h"
@@ -84,7 +88,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
 
     id<MTLDevice> mtl_device = nil;
 
-#ifdef VK_EXT_METAL_OBJECTS_SPEC_VERSION
+#if HAVE_VULKAN && defined(VK_EXT_METAL_OBJECTS_SPEC_VERSION)
     pl_gpu gpu = ra_pl_get(mapper->ra);
     if (gpu) {
         pl_vulkan vulkan = pl_vulkan_get(gpu);
@@ -111,8 +115,26 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     }
 #endif
 
+#if HAVE_METAL
     if (!mtl_device) {
-        mtl_device = MTLCreateSystemDefaultDevice();
+        pl_gpu metal_gpu = ra_pl_get(mapper->ra);
+        if (metal_gpu) {
+            pl_metal metal = pl_metal_get(metal_gpu);
+            if (metal && metal->device) {
+                mtl_device = (__bridge id<MTLDevice>) metal->device;
+                [mtl_device retain];
+            }
+        }
+    }
+#endif
+
+    if (!mtl_device) {
+        mtl_device = MTLCreateSystemDefaultDevice(); // caller owns
+    }
+
+    if (!mtl_device) {
+        MP_ERR(mapper, "Failed to obtain a Metal device.\n");
+        return -1;
     }
 
     CVReturn err = CVMetalTextureCacheCreate(
@@ -125,7 +147,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     [mtl_device release];
 
     if (err != noErr) {
-        MP_ERR(mapper, "Failure in CVOpenGLESTextureCacheCreate: %d\n", err);
+        MP_ERR(mapper, "Failure in CVMetalTextureCacheCreate: %d\n", err);
         return -1;
     }
 
@@ -144,7 +166,8 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
         }
     }
 
-    CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
+    if (p->mtl_texture_cache)
+        CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
 }
 
 static const struct {
@@ -198,7 +221,7 @@ static const struct {
     { NULL,            MTLPixelFormatInvalid },
 };
 
-static MTLPixelFormat get_mtl_fmt(const char* glsl)
+static MTLPixelFormat get_mtl_fmt(const char *glsl)
 {
     if (!glsl)
         return MTLPixelFormatInvalid;
@@ -206,6 +229,66 @@ static MTLPixelFormat get_mtl_fmt(const char* glsl)
     for (int i = 0; mtl_fmts[i].glsl; i++) {
         if (!strcmp(glsl, mtl_fmts[i].glsl))
             return mtl_fmts[i].mtl;
+    }
+
+    return MTLPixelFormatInvalid;
+}
+
+static MTLPixelFormat get_mtl_fmt_name(const char *name)
+{
+    static const struct {
+        const char *name;
+        MTLPixelFormat mtl;
+    } fmts[] = {
+        {"r8",           MTLPixelFormatR8Unorm},
+        {"rg8",          MTLPixelFormatRG8Unorm},
+        {"rgba8",        MTLPixelFormatRGBA8Unorm},
+        {"bgra8",        MTLPixelFormatBGRA8Unorm},
+        {"r16",          MTLPixelFormatR16Unorm},
+        {"rg16",         MTLPixelFormatRG16Unorm},
+        {"rgba16",       MTLPixelFormatRGBA16Unorm},
+        {"r8s",          MTLPixelFormatR8Snorm},
+        {"rg8s",         MTLPixelFormatRG8Snorm},
+        {"rgba8s",       MTLPixelFormatRGBA8Snorm},
+        {"r16s",         MTLPixelFormatR16Snorm},
+        {"rg16s",        MTLPixelFormatRG16Snorm},
+        {"rgba16s",      MTLPixelFormatRGBA16Snorm},
+        {"r16hf",        MTLPixelFormatR16Float},
+        {"rg16hf",       MTLPixelFormatRG16Float},
+        {"rgba16hf",     MTLPixelFormatRGBA16Float},
+        {"r32f",         MTLPixelFormatR32Float},
+        {"rg32f",        MTLPixelFormatRG32Float},
+        {"rgba32f",      MTLPixelFormatRGBA32Float},
+        {"r8u",          MTLPixelFormatR8Uint},
+        {"rg8u",         MTLPixelFormatRG8Uint},
+        {"rgba8u",       MTLPixelFormatRGBA8Uint},
+        {"r16u",         MTLPixelFormatR16Uint},
+        {"rg16u",        MTLPixelFormatRG16Uint},
+        {"rgba16u",      MTLPixelFormatRGBA16Uint},
+        {"r32u",         MTLPixelFormatR32Uint},
+        {"rg32u",        MTLPixelFormatRG32Uint},
+        {"rgba32u",      MTLPixelFormatRGBA32Uint},
+        {"r8i",          MTLPixelFormatR8Sint},
+        {"rg8i",         MTLPixelFormatRG8Sint},
+        {"rgba8i",       MTLPixelFormatRGBA8Sint},
+        {"r16i",         MTLPixelFormatR16Sint},
+        {"rg16i",        MTLPixelFormatRG16Sint},
+        {"rgba16i",      MTLPixelFormatRGBA16Sint},
+        {"r32i",         MTLPixelFormatR32Sint},
+        {"rg32i",        MTLPixelFormatRG32Sint},
+        {"rgba32i",      MTLPixelFormatRGBA32Sint},
+        {"rgb10a2",      MTLPixelFormatRGB10A2Unorm},
+        {"bgr10a2",      MTLPixelFormatBGR10A2Unorm},
+        {"rgb10a2u",     MTLPixelFormatRGB10A2Uint},
+        {"rg11b10f",     MTLPixelFormatRG11B10Float},
+        {NULL,           MTLPixelFormatInvalid},
+    };
+    if (!name)
+        return MTLPixelFormatInvalid;
+
+    for (int i = 0; fmts[i].name; i++) {
+        if (!strcmp(name, fmts[i].name))
+            return fmts[i].mtl;
     }
 
     return MTLPixelFormatInvalid;
@@ -228,9 +311,22 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         const struct ra_format *fmt = p->desc.planes[i];
 
         pl_fmt plfmt = ra_pl_fmt_get(fmt);
-        MTLPixelFormat format = get_mtl_fmt(plfmt->glsl_format);
+        if (!plfmt) {
+            MP_ERR(mapper, "Format unsupported.\n");
+            return -1;
+        }
 
-        if (!format) {
+        MTLPixelFormat format = get_mtl_fmt(plfmt->glsl_format);
+#if HAVE_METAL
+        if (gpu && pl_metal_get(gpu)) {
+            MTLPixelFormat name_fmt = get_mtl_fmt_name(plfmt->name);
+            if (name_fmt != MTLPixelFormatInvalid)
+                format = name_fmt;
+        }
+#endif
+        if (format == MTLPixelFormatInvalid)
+            format = get_mtl_fmt_name(plfmt->name);
+        if (format == MTLPixelFormatInvalid) {
             MP_ERR(mapper, "Format unsupported.\n");
             return -1;
         }

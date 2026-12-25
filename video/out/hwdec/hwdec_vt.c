@@ -57,7 +57,7 @@ static int init(struct ra_hwdec *hw)
     }
 
     if (!p->interop_map || !p->interop_unmap) {
-        MP_VERBOSE(hw, "VT hwdec only works with OpenGL or Vulkan backends.\n");
+        MP_VERBOSE(hw, "VT hwdec only works with OpenGL, Vulkan, or Metal backends.\n");
         return -1;
     }
 

@@ -7417,6 +7417,8 @@ them.
         Android/EGL. Requires ``--wid`` be set to an ``android.view.Surface``.
     macvk
         Vulkan on macOS with a metal surface through a translation layer (experimental)
+    metal
+        Native Metal on macOS (requires macOS 14+ on Apple Silicon)
 
     This is an object settings list option. See `List Options`_ for details.
 
@@ -7431,6 +7433,8 @@ them.
         Allow only OpenGL (requires OpenGL 2.1+ or GLES 2.0+)
     vulkan
         Allow only Vulkan (requires a valid/working ``--spirv-compiler``)
+    metal
+        Allow only Metal (requires macOS 14+ on Apple Silicon)
     d3d11
         Allow only ``--gpu-context=d3d11``
 

@@ -1559,23 +1559,6 @@ videotoolbox_gl = get_option('videotoolbox-gl').require(
     error_message: 'gl-cocoa nor ios-gl could be found!',
 )
 features += {'videotoolbox-gl': videotoolbox_gl.allowed()}
-corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
-    get_option('videotoolbox-pl').require(darwin))
-videotoolbox_pl = get_option('videotoolbox-pl').require(
-    features['vulkan'] and corevideo.found(),
-    error_message: 'vulkan or CV metal support could be found!',
-)
-features += {'videotoolbox-pl': videotoolbox_pl.allowed()}
-if features['videotoolbox-gl'] or features['videotoolbox-pl'] or features['ios-gl']
-    sources += files('video/out/hwdec/hwdec_vt.c')
-endif
-if features['videotoolbox-gl']
-    sources += files('video/out/hwdec/hwdec_mac_gl.c')
-endif
-if features['videotoolbox-pl']
-    dependencies += corevideo
-    sources += files('video/out/hwdec/hwdec_vt_pl.m')
-endif
 
 
 # macOS features
@@ -1633,6 +1616,38 @@ features += {'swift': swift.allowed()}
 
 if features['cocoa'] and not features['swift'] and get_option('cplayer')
     error('cplayer enabled but no suitable swift version could be found or was disabled!')
+endif
+
+metal_opt = get_option('metal').require(
+    darwin and host_machine.cpu_family() == 'aarch64' and
+    features['cocoa'] and features['swift'] and
+    macos_sdk_version.version_compare('>= 14') and
+    libplacebo.get_variable('pl_has_metal', default_value: '0') == '1',
+    error_message: 'Metal requires Apple Silicon, macOS 14+ SDK, Swift, and a Metal-capable libplacebo!',
+)
+metal = dependency('appleframeworks', modules: ['Metal', 'Foundation'],
+                   required: metal_opt)
+features += {'metal': metal.found()}
+if features['metal']
+    dependencies += metal
+endif
+
+corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
+    get_option('videotoolbox-pl').require(darwin))
+videotoolbox_pl = get_option('videotoolbox-pl').require(
+    (features['vulkan'] or features['metal']) and corevideo.found(),
+    error_message: 'vulkan or Metal support could not be found!',
+)
+features += {'videotoolbox-pl': videotoolbox_pl.allowed()}
+if features['videotoolbox-pl']
+    dependencies += corevideo
+    sources += files('video/out/hwdec/hwdec_vt_pl.m')
+endif
+if features['videotoolbox-gl'] or features['videotoolbox-pl'] or features['ios-gl']
+    sources += files('video/out/hwdec/hwdec_vt.c')
+endif
+if features['videotoolbox-gl']
+    sources += files('video/out/hwdec/hwdec_mac_gl.c')
 endif
 
 swift_sources = []
@@ -1693,10 +1708,15 @@ if features['macos-cocoa-cb']
                            'video/out/cocoa_cb_common.swift',
                            'video/out/mac/gl_layer.swift')
 endif
-if features['cocoa'] and features['vulkan'] and features['swift']
+if features['cocoa'] and features['swift'] and (features['vulkan'] or features['metal'])
     swift_sources += files('video/out/mac_common.swift',
                            'video/out/mac/metal_layer.swift')
+endif
+if features['cocoa'] and features['swift'] and features['vulkan']
     sources += files('video/out/vulkan/context_mac.m')
+endif
+if features['cocoa'] and features['swift'] and features['metal']
+    sources += files('video/out/metal/context.m')
 endif
 
 macos_media_player = get_option('macos-media-player').require(
@@ -1962,6 +1982,7 @@ summary({'cocoa': features['cocoa'] and features['swift'],
          'javascript': features['javascript'],
          'libmpv': get_option('libmpv'),
          'lua': features['lua'],
+         'metal': features['metal'],
          'opengl': features['gl'],
          'vulkan': features['vulkan'],
          'wayland': features['wayland'],

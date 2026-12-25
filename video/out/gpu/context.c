@@ -43,6 +43,11 @@ extern const struct ra_ctx_fns ra_ctx_angle;
 extern const struct ra_ctx_fns ra_ctx_dxgl;
 extern const struct ra_ctx_fns ra_ctx_android;
 
+/* Metal */
+#if HAVE_METAL
+extern const struct ra_ctx_fns ra_ctx_metal;
+#endif
+
 /* Vulkan */
 extern const struct ra_ctx_fns ra_ctx_vulkan_wayland;
 extern const struct ra_ctx_fns ra_ctx_vulkan_win;
@@ -80,6 +85,11 @@ static const struct ra_ctx_fns *const contexts[] = {
 // Direct3D contexts:
 #if HAVE_D3D11
     &ra_ctx_d3d11,
+#endif
+
+// Metal contexts:
+#if HAVE_METAL && HAVE_COCOA && HAVE_SWIFT
+    &ra_ctx_metal,
 #endif
 
 // Vulkan contexts:

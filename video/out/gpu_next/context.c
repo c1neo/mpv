@@ -47,12 +47,25 @@
 # endif
 #endif
 
+#if HAVE_METAL
+#include "video/out/metal/context.h"
+#endif
+
 #if HAVE_VULKAN
 #include "video/out/vulkan/context.h"
 #endif
 
 static bool create_gpu(struct gpu_ctx *ctx, bool probing)
 {
+#if HAVE_METAL
+    struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
+    if (mctx) {
+        ctx->pllog = mctx->pllog;
+        ctx->gpu = mctx->gpu;
+        return true;
+    }
+#endif
+
 #if HAVE_VULKAN
     struct mpvk_ctx *vkctx = ra_vk_ctx_get(ctx->ra_ctx);
     if (vkctx) {
@@ -131,6 +144,14 @@ static void gl_swap_buffers(void *priv)
 
 bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
 {
+#if HAVE_METAL
+    struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
+    if (mctx) {
+        ctx->swapchain = mctx->swapchain;
+        return true;
+    }
+#endif
+
 #if HAVE_VULKAN
     struct mpvk_ctx *vkctx = ra_vk_ctx_get(ctx->ra_ctx);
     if (vkctx) {
@@ -236,6 +257,12 @@ void gpu_ctx_unwrap_ra_tex(pl_gpu gpu, struct ra *ra, pl_tex *tex)
 
 bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h)
 {
+#if HAVE_METAL
+    if (ra_metal_ctx_get(ctx->ra_ctx))
+        // metal RA handles this by itself
+        return true;
+#endif
+
 #if HAVE_VULKAN
     if (ra_vk_ctx_get(ctx->ra_ctx))
         // vulkan RA handles this by itself
@@ -263,6 +290,13 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
     struct gpu_ctx *ctx = *ctxp;
     if (!ctx)
         return;
+
+#if HAVE_METAL
+    if (ra_metal_ctx_get(ctx->ra_ctx))
+        // metal RA context handles pl cleanup by itself,
+        // skip common local clean-up.
+        goto skip_common_pl_cleanup;
+#endif
 
 #if HAVE_VULKAN
     if (ra_vk_ctx_get(ctx->ra_ctx))
@@ -293,7 +327,7 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
     if (ctx->pllog)
         pl_log_destroy(&ctx->pllog);
 
-#if HAVE_VULKAN
+#if HAVE_METAL || HAVE_VULKAN
 skip_common_pl_cleanup:
 #endif
 
