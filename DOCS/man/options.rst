@@ -6038,9 +6038,12 @@ them.
 
         The video region is rendered at native resolution and upscaled by
         MetalFX, while background, borders, OSD, and subtitles are composited
-        at output resolution. Subtitles with ``--blend-subtitles=video`` are
-        scaled with the video instead; ``--blend-subtitles=yes`` falls back to
-        normal libplacebo scaling. Scaled screenshots use the same path.
+        at output resolution. This also applies to
+        ``--blend-subtitles=yes``, with subtitles using the video crop and zoom
+        geometry and being composited from the nearest frame after video
+        mixing. Subtitles with ``--blend-subtitles=video`` are scaled and
+        blended with the video per mixed frame instead. Scaled screenshots use
+        the same path.
 
     ``ewa_lanczos``
         Elliptic weighted average Lanczos scaling. Also known as Jinc.
@@ -8260,6 +8263,13 @@ them.
 
     If ``video`` is selected, the behavior is similar to ``yes``, but subs are
     drawn at the video's native resolution, and scaled along with the video.
+
+    .. note:: With ``--scale=metalfx``, video is mixed across frames before
+              upscaling, but ``--blend-subtitles=yes`` subtitle overlays are
+              composited after upscaling using the nearest frame's subtitles
+              instead of being blended per mixed frame.
+              ``--blend-subtitles=video`` is still blended with the video per
+              mixed frame.
 
     .. note:: ``--vo=gpu-next`` with ``--blend-subtitles=video`` will
               correctly follow ``--video-rotate`` if rotated in 90-degree steps.

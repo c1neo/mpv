@@ -1974,17 +1974,20 @@ static struct pl_frame metal_fx_src_frame(pl_tex tex,
 }
 
 // Composite the upscaled video into the final target (background, crop,
-// overlays).
+// overlays). Extra overlays are composited under the target's own overlays.
 static bool metal_fx_composite(struct mppl_video *p, pl_tex video_tex,
                                const struct pl_frame *target,
                                const struct pl_color_space *video_color,
                                const struct pl_render_params *base,
-                               bool scaled_fallback)
+                               bool scaled_fallback,
+                               const struct pl_overlay *extra_overlays,
+                               int num_extra_overlays)
 {
     pl_tex fbo = target->planes[0].texture;
+    int num_overlays = target->num_overlays + num_extra_overlays;
     // Fast path: full-window video with no overlays, dithering or output
     // processing can be copied directly.
-    if (!scaled_fallback && target->num_overlays == 0 &&
+    if (!scaled_fallback && num_overlays == 0 &&
         !pl_frame_is_cropped(target) && !target->icc && !target->lut &&
         !(base->dither_params || base->error_diffusion || base->force_dither) &&
         pl_color_space_equal(video_color, &target->color) &&
@@ -2001,8 +2004,25 @@ static bool metal_fx_composite(struct mppl_video *p, pl_tex video_tex,
         return true;
     }
 
+    struct pl_overlay *overlays = NULL;
+    if (num_extra_overlays) {
+        overlays = talloc_array(NULL, struct pl_overlay, num_overlays);
+        if (!overlays)
+            return false;
+        memcpy(overlays, extra_overlays,
+               num_extra_overlays * sizeof(*overlays));
+        if (target->num_overlays) {
+            memcpy(overlays + num_extra_overlays, target->overlays,
+                   target->num_overlays * sizeof(*overlays));
+        }
+    }
+
     struct pl_frame src = metal_fx_src_frame(video_tex, target, video_color);
     struct pl_frame out = *target;
+    if (overlays) {
+        out.overlays = overlays;
+        out.num_overlays = num_overlays;
+    }
 
     struct pl_render_params params = *base;
     // The intermediate pass already applied hooks, image processing and the
@@ -2034,7 +2054,9 @@ static bool metal_fx_composite(struct mppl_video *p, pl_tex video_tex,
         out.icc = NULL;
         src.color = out.color;
     }
-    return pl_render_image(p->rr, &src, &out, &params);
+    bool ok = pl_render_image(p->rr, &src, &out, &params);
+    talloc_free(overlays);
+    return ok;
 }
 #endif
 
@@ -2117,8 +2139,11 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
 #endif
     }
     struct pl_frame final_target = target;
-
+    const struct pl_frame *subs_target = &target;
 #if HAVE_METAL
+    struct pl_frame subs_target_frame;
+    const struct pl_overlay *subs_overlays = NULL;
+    int num_subs_overlays = 0;
     bool use_metal_fx = false;
     struct metal_fx_plan fx_plan;
     struct pl_color_space fx_color = metal_fx_target_color(&target, &params);
@@ -2136,7 +2161,6 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     } else if (fx_requested &&
                // MetalFX ignores input alpha and always outputs opaque.
                !p->ra_ctx->opts.want_alpha &&
-               opts->blend_subs != BLEND_SUBS_YES &&
                !((params.background == PL_CLEAR_TILES ||
                   params.border == PL_CLEAR_TILES) &&
                  (frame->current ? frame->current->params.repr.alpha
@@ -2193,6 +2217,13 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
 #if HAVE_METAL
     if (!use_metal_fx)
         final_target = target;
+    if (use_metal_fx && opts->blend_subs == BLEND_SUBS_YES) {
+        // Blend subtitles at output resolution on the composite target.
+        subs_target_frame = final_target;
+        apply_crop(&subs_target_frame, p->dst, swframe->fbo->params.w,
+                   swframe->fbo->params.h);
+        subs_target = &subs_target_frame;
+    }
 #else
     final_target = target;
 #endif
@@ -2238,6 +2269,11 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
             break;
         }
 
+#if HAVE_METAL
+        const struct pl_frame *subs_frame =
+            use_metal_fx && opts->blend_subs == BLEND_SUBS_YES
+                ? pl_frame_mix_nearest(&mix) : NULL;
+#endif
         // Update source crop and overlays on all existing frames. We
         // technically own the `pl_frame` struct so this is kosher. This could
         // be partially avoided by instead flushing the queue on resizes, but
@@ -2251,8 +2287,8 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                 if (frame->redraw)
                     p->osd_sync++;
                 if (fp->osd_sync < p->osd_sync) {
-                    float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target.crop);
-                    float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : target.crop);
+                    float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : subs_target->crop);
+                    float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image->crop : subs_target->crop);
                     float rx = w / pl_rect_w(image->crop);
                     float ry = h / pl_rect_h(image->crop);
                     struct mp_osd_res res = {
@@ -2273,6 +2309,20 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                     stats_time_end(p->stats, "osd-blend-update");
                     fp->osd_sync = p->osd_sync;
                 }
+                // Restore the cached overlays in case MetalFX suppressed them
+                // on a previous render of this queued frame.
+                image->overlays = fp->subs.overlays;
+                image->num_overlays = fp->subs.num_overlays;
+#if HAVE_METAL
+                if (use_metal_fx && opts->blend_subs == BLEND_SUBS_YES) {
+                    if (image == subs_frame) {
+                        subs_overlays = fp->subs.overlays;
+                        num_subs_overlays = fp->subs.num_overlays;
+                    }
+                    // Composited at output resolution, not with the video.
+                    image->num_overlays = 0;
+                }
+#endif
             } else {
                 // Disable overlays when blend_subs is disabled
                 image->num_overlays = 0;
@@ -2347,7 +2397,8 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                    swframe->fbo->params.h);
         update_tm_viz(&pars->color_map_params, &final_target);
         bool present_ok = metal_fx_composite(p, present_tex, &final_target,
-                                             &video_color, &params, !upscaled);
+                                             &video_color, &params, !upscaled,
+                                             subs_overlays, num_subs_overlays);
         stats_time_end(p->stats, "metal-fx");
         if (!present_ok) {
             MP_ERR(p, "Failed presenting MetalFX frame!\n");
@@ -2442,6 +2493,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
     bool use_metal_fx = false;
     struct pl_frame final_target;
     struct pl_frame video_target = {0};
+    const struct pl_overlay *subs_overlays = NULL;
+    int num_subs_overlays = 0;
 #endif
 
     update_options(p);
@@ -2591,7 +2644,6 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
 #if HAVE_METAL
     if (args->scaled && !p->ra_ctx->opts.want_alpha &&
         opts->scaler[SCALER_SCALE].kernel.function == SCALER_METALFX &&
-        opts->blend_subs != BLEND_SUBS_YES &&
         !((params.background == PL_CLEAR_TILES ||
            params.border == PL_CLEAR_TILES) &&
           mpi->params.repr.alpha != PL_ALPHA_NONE) &&
@@ -2654,8 +2706,17 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
         int subs_flags = osd_flags;
         enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
             ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
-        float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : rtarget->crop);
-        float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : rtarget->crop);
+        const struct pl_frame *subs_target = rtarget;
+#if HAVE_METAL
+        struct pl_frame output_target = {0};
+        if (use_metal_fx && opts->blend_subs == BLEND_SUBS_YES) {
+            output_target = final_target;
+            apply_crop(&output_target, dst, fbo->params.w, fbo->params.h);
+            subs_target = &output_target;
+        }
+#endif
+        float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : subs_target->crop);
+        float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : subs_target->crop);
         float rx = w / pl_rect_w(image.crop);
         float ry = h / pl_rect_h(image.crop);
         struct mp_osd_res res = {
@@ -2668,8 +2729,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
             .display_par = 1.0,
         };
 #if HAVE_METAL
-        if (use_metal_fx && opts->blend_subs == BLEND_SUBS_VIDEO) {
-            // OSD stays at full resolution; only subtitles scale with video.
+        if (use_metal_fx) {
+            // OSD stays at full resolution; subtitles use the video geometry.
             int osd_only_flags = OSD_DRAW_OSD_ONLY;
             if (!args->osd)
                 osd_only_flags |= OSD_DRAW_SUB_ONLY;
@@ -2686,6 +2747,14 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
                         &fp->subs, &image, mpi,
                         mpi->params.stereo3d, 0);
         fp->osd_sync = 0;
+#if HAVE_METAL
+        if (use_metal_fx && opts->blend_subs == BLEND_SUBS_YES) {
+            subs_overlays = fp->subs.overlays;
+            num_subs_overlays = fp->subs.num_overlays;
+            // Composited at output resolution, not with the video.
+            image.num_overlays = 0;
+        }
+#endif
     } else {
         struct pl_frame *osd_target = rtarget;
 #if HAVE_METAL
@@ -2730,7 +2799,8 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
         apply_crop(&final_target, dst, fbo->params.w, fbo->params.h);
         update_tm_viz(&pars->color_map_params, &final_target);
         if (!metal_fx_composite(p, present_tex, &final_target,
-                                &video_target.color, &params, !upscaled)) {
+                                &video_target.color, &params, !upscaled,
+                                subs_overlays, num_subs_overlays)) {
             MP_ERR(p, "Failed presenting MetalFX screenshot frame!\n");
             goto done;
         }
