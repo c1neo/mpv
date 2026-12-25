@@ -275,6 +275,7 @@ struct gl_video {
     bool hwdec_active;
 
     bool dsi_warned;
+    bool metalfx_warned;
     bool broken_frame; // temporary error state
 
     bool colorspace_override_warned;
@@ -333,6 +334,7 @@ static const struct m_opt_choice_alternatives scale_filters[] = {
     NON_POLAR_FILTER_KERNELS
     POLAR_FILTER_KERNELS
     FILTER_WINDOWS
+    {"metalfx", SCALER_METALFX},
     {0},
 };
 
@@ -4009,6 +4011,18 @@ static bool check_dumb_mode(struct gl_video *p)
 static void check_gl_features(struct gl_video *p)
 {
     struct ra *ra = p->ra;
+
+    for (int n = 0; n < SCALER_COUNT; n++) {
+        if (p->opts.scaler[n].kernel.function == SCALER_METALFX) {
+            if (!p->metalfx_warned) {
+                MP_WARN(p, "MetalFX is only supported by --vo=gpu-next with "
+                           "the Metal backend; falling back to lanczos.\n");
+                p->metalfx_warned = true;
+            }
+            p->opts.scaler[n].kernel.function = SCALER_LANCZOS;
+        }
+    }
+
     bool have_float_tex = !!ra_find_float16_format(ra, 1);
     bool have_mglsl = ra->glsl_version >= 130; // modern GLSL
     const struct ra_format *rg_tex = ra_find_unorm_format(p->ra, 1, 2);

@@ -6030,6 +6030,18 @@ them.
 
         (This filter is an alias for ``sinc``-windowed ``sinc``)
 
+    ``metalfx``
+        Spatial upscaling using Apple's MetalFX framework. Requires
+        ``--vo=gpu-next`` with ``--gpu-api=metal``, macOS 14+ on Apple
+        Silicon, and opaque output. Only used when the video is actually
+        upscaled; unsupported cases fall back to normal libplacebo scaling.
+
+        The video region is rendered at native resolution and upscaled by
+        MetalFX, while background, borders, OSD, and subtitles are composited
+        at output resolution. Subtitles with ``--blend-subtitles=video`` are
+        scaled with the video instead; ``--blend-subtitles=yes`` falls back to
+        normal libplacebo scaling. Scaled screenshots use the same path.
+
     ``ewa_lanczos``
         Elliptic weighted average Lanczos scaling. Also known as Jinc.
         Relatively slow, but very good quality. The radius can be controlled

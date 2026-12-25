@@ -31,6 +31,9 @@
 #include "video.h"
 #include "context.h"
 #include "config.h"
+#if HAVE_METAL
+#include <libplacebo/metal.h>
+#endif
 #include "common/common.h"
 #include "common/stats.h"
 #include "misc/io_utils.h"
@@ -104,6 +107,13 @@ struct hwdec_slot {
     bool acquired;            // between acquire and release of a render pass
     pl_tex tex[4];            // plane textures of the current mapping
 };
+
+#if HAVE_METAL
+struct metal_fx_res {
+    pl_metal_fx fx;
+    pl_tex in, out;
+};
+#endif
 
 struct mppl_video {
     struct mp_log *log;
@@ -182,6 +192,16 @@ struct mppl_video {
 
     // Bits per channel of the framebuffer, 0 if unknown
     int fb_depth;
+
+    bool metalfx_warned;
+#if HAVE_METAL
+    struct metal_fx_res mfx;
+    bool mfx_key_valid;
+    bool mfx_broken;
+    int mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h;
+    pl_fmt mfx_target_fmt;
+    struct pl_color_space mfx_color;
+#endif
 };
 
 static void update_render_options(struct mppl_video *p);
@@ -1695,6 +1715,329 @@ void mppl_video_skip_frame(struct mppl_video *p, struct vo_frame *frame)
     }
 }
 
+#if HAVE_METAL
+struct metal_fx_plan {
+    int in_w, in_h;   // Native-scale intermediate dimensions
+    int out_w, out_h; // Upscaled output dimensions
+};
+
+// Visible video size in display pixels (crop, rotation, SAR, zoom/pan).
+static bool metal_fx_visible_dsize(struct mppl_video *p, double *out_w,
+                                   double *out_h)
+{
+    const struct mp_image_params *par = &p->image_params;
+    int dw, dh;
+    mp_image_params_get_dsize(par, &dw, &dh);
+
+    int content_w = par->w, content_h = par->h;
+    struct mp_rect base = {0, 0, par->w, par->h};
+    if (mp_image_crop_valid(par))
+        base = par->crop;
+    if (par->rotate % 180 == 90) {
+        MPSWAP(int, content_w, content_h);
+        MPSWAP(int, dw, dh);
+    }
+    mp_rect_rotate(&base, content_w, content_h, par->rotate);
+
+    int base_w = mp_rect_w(base), base_h = mp_rect_h(base);
+    int src_w = mp_rect_w(p->src), src_h = mp_rect_h(p->src);
+    if (base_w <= 0 || base_h <= 0 || src_w <= 0 || src_h <= 0 ||
+        dw <= 0 || dh <= 0)
+        return false;
+
+    *out_w = (double) dw * src_w / base_w;
+    *out_h = (double) dh * src_h / base_h;
+    return true;
+}
+
+// Native-scale size of the upscaled video area (excluding bars); returns
+// false if no upscale is needed.
+static bool metal_fx_plan(struct mppl_video *p, struct mp_rect dst,
+                          int full_w, int full_h, struct metal_fx_plan *plan)
+{
+    const struct gl_video_opts *opts = p->opts_cache->opts;
+    if (opts->scaler[SCALER_SCALE].kernel.function != SCALER_METALFX)
+        return false;
+    if (full_w <= 0 || full_h <= 0)
+        return false;
+    if (dst.x1 <= dst.x0 || dst.y1 <= dst.y0)
+        return false;
+
+    double vw, vh;
+    if (!metal_fx_visible_dsize(p, &vw, &vh))
+        return false;
+
+    int out_w = dst.x1 - dst.x0;
+    int out_h = dst.y1 - dst.y0;
+    double scale = MPMIN(out_w / vw, out_h / vh);
+    if (scale <= 1.0 + 1e-3)
+        return false;
+
+    int in_w = MPCLAMP((int) lround(out_w / scale), 1, out_w);
+    int in_h = MPCLAMP((int) lround(out_h / scale), 1, out_h);
+    if (in_w == out_w && in_h == out_h)
+        return false;
+
+    *plan = (struct metal_fx_plan) {
+        .in_w = in_w,
+        .in_h = in_h,
+        .out_w = out_w,
+        .out_h = out_h,
+    };
+    return true;
+}
+
+static void metal_fx_set_repr_bits(struct pl_color_repr *repr, pl_fmt fmt)
+{
+    int bits = 0;
+    for (int i = 0; i < fmt->num_components; i++)
+        bits = MPMAX(bits, fmt->component_depth[i]);
+    if (bits > 0) {
+        repr->bits.sample_depth = bits;
+        repr->bits.color_depth = bits;
+        repr->bits.bit_shift = 0;
+    }
+}
+
+static struct pl_color_space metal_fx_target_color(
+    const struct pl_frame *target, const struct pl_render_params *params)
+{
+    struct pl_color_space color = target->color;
+    if (!target->icc || (params->lut && params->lut_type == PL_LUT_CONVERSION))
+        return color;
+    color.primaries = target->icc->containing_primaries;
+    color.hdr = target->icc->csp.hdr;
+    if (target->icc->csp.transfer)
+        color.transfer = target->icc->csp.transfer;
+    // Leave ICC encoding to the composite pass.
+    color.transfer = PL_COLOR_TRC_LINEAR;
+    return color;
+}
+
+static void metal_fx_res_destroy(struct mppl_video *p, struct metal_fx_res *res)
+{
+    pl_metal_fx_destroy(&res->fx);
+    pl_tex_destroy(p->gpu, &res->in);
+    pl_tex_destroy(p->gpu, &res->out);
+}
+
+static bool metal_fx_res_create(struct mppl_video *p, struct metal_fx_res *res,
+                                int in_w, int in_h, int out_w, int out_h,
+                                pl_fmt primary_fmt,
+                                const struct pl_color_space *color)
+{
+    pl_metal metal = pl_metal_get(p->gpu);
+    if (!metal)
+        return false;
+
+    pl_fmt candidates[3];
+    int num = 0;
+    if (primary_fmt)
+        candidates[num++] = primary_fmt;
+    static const char *fallbacks[] = { "rgba16hf", "bgra8" };
+    for (int i = 0; i < MP_ARRAY_SIZE(fallbacks); i++) {
+        pl_fmt fmt = pl_find_named_fmt(p->gpu, fallbacks[i]);
+        if (!fmt)
+            continue;
+        bool dup = false;
+        for (int j = 0; j < num; j++)
+            dup |= candidates[j] == fmt;
+        if (!dup)
+            candidates[num++] = fmt;
+    }
+
+    const enum pl_fmt_caps req = PL_FMT_CAP_SAMPLEABLE |
+                                 PL_FMT_CAP_RENDERABLE |
+                                 PL_FMT_CAP_BLITTABLE;
+    struct pl_color_space csp = color ? *color : (struct pl_color_space){0};
+    for (int i = 0; i < num; i++) {
+        pl_fmt fmt = candidates[i];
+        if ((fmt->caps & req) != req)
+            continue;
+        pl_metal_fx fx = pl_metal_fx_create(metal, pl_metal_fx_params(
+            .input_w = in_w,
+            .input_h = in_h,
+            .output_w = out_w,
+            .output_h = out_h,
+            .input_format = fmt,
+            .output_format = fmt,
+            .color = csp,
+        ));
+        if (!fx)
+            continue;
+
+        // No host/export flags: MetalFX requires private texture storage.
+        struct pl_tex_params tparams = {
+            .format = fmt,
+            .sampleable = true,
+            .renderable = true,
+            .blit_src = true,
+            .blit_dst = true,
+            .storable = !!(fmt->caps & PL_FMT_CAP_STORABLE),
+        };
+        tparams.w = in_w;
+        tparams.h = in_h;
+        pl_tex in = pl_tex_create(p->gpu, &tparams);
+        if (!in) {
+            pl_metal_fx_destroy(&fx);
+            continue;
+        }
+        tparams.w = out_w;
+        tparams.h = out_h;
+        pl_tex out = pl_tex_create(p->gpu, &tparams);
+        if (!out) {
+            pl_tex_destroy(p->gpu, &in);
+            pl_metal_fx_destroy(&fx);
+            continue;
+        }
+        *res = (struct metal_fx_res){ .fx = fx, .in = in, .out = out };
+        return true;
+    }
+    return false;
+}
+
+static void metal_fx_release(struct mppl_video *p)
+{
+    metal_fx_res_destroy(p, &p->mfx);
+    p->mfx_key_valid = false;
+    p->mfx_broken = false;
+}
+
+static bool metal_fx_ensure(struct mppl_video *p, const struct metal_fx_plan *plan,
+                            pl_fmt target_fmt, const struct pl_color_space *color)
+{
+    int out_w = plan->out_w, out_h = plan->out_h;
+    bool same = p->mfx_key_valid &&
+        p->mfx_in_w == plan->in_w && p->mfx_in_h == plan->in_h &&
+        p->mfx_out_w == out_w && p->mfx_out_h == out_h &&
+        p->mfx_target_fmt == target_fmt &&
+        pl_color_space_equal(&p->mfx_color, color);
+    if (same) {
+        if (p->mfx_broken || !p->mfx.fx) {
+            if (p->mfx.in || p->mfx.out || p->mfx.fx)
+                metal_fx_res_destroy(p, &p->mfx);
+            return false;
+        }
+        return true;
+    }
+
+    metal_fx_release(p);
+    p->mfx_key_valid = true;
+    p->mfx_in_w = plan->in_w;
+    p->mfx_in_h = plan->in_h;
+    p->mfx_out_w = out_w;
+    p->mfx_out_h = out_h;
+    p->mfx_target_fmt = target_fmt;
+    p->mfx_color = *color;
+
+    if (metal_fx_res_create(p, &p->mfx, plan->in_w, plan->in_h,
+                            out_w, out_h, target_fmt, color))
+    {
+        p->mfx_broken = false;
+        MP_VERBOSE(p, "MetalFX spatial upscaler active: %dx%d -> %dx%d (%s)\n",
+                   plan->in_w, plan->in_h, out_w, out_h,
+                   p->mfx.in->params.format->name);
+        return true;
+    }
+
+    if (!p->metalfx_warned) {
+        MP_WARN(p, "MetalFX spatial upscaler failed to initialize; "
+                   "falling back to normal scaling.\n");
+        p->metalfx_warned = true;
+    }
+    return false;
+}
+
+static struct pl_frame metal_fx_src_frame(pl_tex tex,
+                                          const struct pl_frame *target,
+                                          const struct pl_color_space *video_color)
+{
+    int num_comps = tex->params.format->num_components;
+    if (target->repr.alpha == PL_ALPHA_NONE)
+        num_comps = MPMIN(num_comps, 3);
+    struct pl_frame src = {
+        .num_planes = 1,
+        .planes = {{
+            .texture = tex,
+            .components = num_comps,
+        }},
+        .crop = { 0, 0, tex->params.w, tex->params.h },
+        .repr = target->repr,
+        .color = *video_color,
+    };
+    // Texture components are in format sample order (e.g. BGR for bgra8);
+    // map back to semantic RGBA.
+    for (int c = 0; c < num_comps; c++)
+        src.planes[0].component_mapping[c] = tex->params.format->sample_order[c];
+    metal_fx_set_repr_bits(&src.repr, tex->params.format);
+    return src;
+}
+
+// Composite the upscaled video into the final target (background, crop,
+// overlays).
+static bool metal_fx_composite(struct mppl_video *p, pl_tex video_tex,
+                               const struct pl_frame *target,
+                               const struct pl_color_space *video_color,
+                               const struct pl_render_params *base,
+                               bool scaled_fallback)
+{
+    pl_tex fbo = target->planes[0].texture;
+    // Fast path: full-window video with no overlays, dithering or output
+    // processing can be copied directly.
+    if (!scaled_fallback && target->num_overlays == 0 &&
+        !pl_frame_is_cropped(target) && !target->icc && !target->lut &&
+        !(base->dither_params || base->error_diffusion || base->force_dither) &&
+        pl_color_space_equal(video_color, &target->color) &&
+        video_tex->params.format == fbo->params.format &&
+        video_tex->params.w == fbo->params.w &&
+        video_tex->params.h == fbo->params.h &&
+        base->corner_rounding <= 0.0f && base->transparency <= 0.0f &&
+        base->edge_feather <= 0.0f)
+    {
+        pl_tex_blit(p->gpu, pl_tex_blit_params(
+            .src = video_tex,
+            .dst = fbo,
+        ));
+        return true;
+    }
+
+    struct pl_frame src = metal_fx_src_frame(video_tex, target, video_color);
+    struct pl_frame out = *target;
+
+    struct pl_render_params params = *base;
+    // The intermediate pass already applied hooks, image processing and the
+    // image LUT. Only composite, optionally rescale, and dither final output.
+    params.frame_mixer = NULL;
+    params.frame_interp_params = NULL;
+    params.deband_params = NULL;
+    params.sigmoid_params = NULL;
+    params.color_adjustment = NULL;
+    params.peak_detect_params = NULL;
+    params.lut = NULL;
+    params.lut_type = PL_LUT_UNKNOWN;
+    params.hooks = NULL;
+    params.num_hooks = 0;
+    params.cone_params = NULL;
+    params.distort_params = NULL;
+    params.info_callback = NULL;
+    params.info_priv = NULL;
+    params.skip_caching_single_frame = true;
+    params.preserve_mixing_cache = false;
+    params.dither_params = base->dither_params;
+    params.error_diffusion = base->error_diffusion;
+    params.force_dither = base->force_dither;
+    params.disable_dither_gamma_correction =
+        base->disable_dither_gamma_correction;
+
+    if (base->lut && base->lut_type == PL_LUT_CONVERSION) {
+        // Conversion LUT output is already final; skip color mapping and ICC.
+        out.icc = NULL;
+        src.color = out.color;
+    }
+    return pl_render_image(p->rr, &src, &out, &params);
+}
+#endif
+
 // Render a frame to a target. hint is the color space requested for the
 // target when hinting is in use, NULL otherwise.
 bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
@@ -1773,14 +2116,86 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
             target.color.transfer = PL_COLOR_TRC_SRGB;
 #endif
     }
+    struct pl_frame final_target = target;
+
+#if HAVE_METAL
+    bool use_metal_fx = false;
+    struct metal_fx_plan fx_plan;
+    struct pl_color_space fx_color = metal_fx_target_color(&target, &params);
+    pl_fmt fx_fmt = pl_find_named_fmt(p->gpu, "rgba16hf");
+    if (!fx_fmt)
+        fx_fmt = swframe->fbo->params.format;
+    const bool fx_requested =
+        opts->scaler[SCALER_SCALE].kernel.function == SCALER_METALFX;
+    if (fx_requested && !pl_metal_get(p->gpu)) {
+        if (!p->metalfx_warned) {
+            MP_WARN(p, "MetalFX requires the Metal GPU backend; "
+                       "falling back to normal scaling.\n");
+            p->metalfx_warned = true;
+        }
+    } else if (fx_requested &&
+               // MetalFX ignores input alpha and always outputs opaque.
+               !p->ra_ctx->opts.want_alpha &&
+               opts->blend_subs != BLEND_SUBS_YES &&
+               !((params.background == PL_CLEAR_TILES ||
+                  params.border == PL_CLEAR_TILES) &&
+                 (frame->current ? frame->current->params.repr.alpha
+                                 : p->image_params.repr.alpha) != PL_ALPHA_NONE) &&
+               metal_fx_plan(p, p->dst, swframe->fbo->params.w,
+                             swframe->fbo->params.h, &fx_plan) &&
+               metal_fx_ensure(p, &fx_plan, fx_fmt, &fx_color))
+    {
+        use_metal_fx = true;
+    }
+#else
+    if (opts->scaler[SCALER_SCALE].kernel.function == SCALER_METALFX &&
+        !p->metalfx_warned)
+    {
+        MP_WARN(p, "MetalFX requires the Metal GPU backend; "
+                   "falling back to normal scaling.\n");
+        p->metalfx_warned = true;
+    }
+#endif
+
+    struct mp_rect dst_rect = p->dst;
+    int target_w = swframe->fbo->params.w;
+    int target_h = swframe->fbo->params.h;
+    struct pl_frame *overlay_target = &target;
+#if HAVE_METAL
+    if (use_metal_fx) {
+        // Render only the video region at native scale; composite background
+        // and OSD at full resolution after MetalFX.
+        target.planes[0].texture = p->mfx.in;
+        target.color = fx_color;
+        target.icc = NULL;
+        target.lut = NULL;
+        target.lut_type = PL_LUT_UNKNOWN;
+        target.overlays = NULL;
+        target.num_overlays = 0;
+        target.crop = (pl_rect2df){ .x0 = 0, .y0 = 0,
+                                    .x1 = fx_plan.in_w, .y1 = fx_plan.in_h };
+        metal_fx_set_repr_bits(&target.repr, p->mfx.in->params.format);
+        dst_rect = (struct mp_rect){ 0, 0, fx_plan.in_w, fx_plan.in_h };
+        target_w = fx_plan.in_w;
+        target_h = fx_plan.in_h;
+        overlay_target = &final_target;
+    }
+#endif
+    int osd_flags = (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0;
     stats_time_start(p->stats, "osd-update");
-    update_overlays(p, p->osd_res,
-                    (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
-                    PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
+    update_overlays(p, p->osd_res, osd_flags,
+                    PL_OVERLAY_COORDS_DST_FRAME,
+                    &p->osd_state, overlay_target, frame->current,
                     frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
     stats_time_end(p->stats, "osd-update");
-    apply_crop(&target, p->dst, swframe->fbo->params.w, swframe->fbo->params.h);
+    apply_crop(&target, dst_rect, target_w, target_h);
     update_tm_viz(&pars->color_map_params, &target);
+#if HAVE_METAL
+    if (!use_metal_fx)
+        final_target = target;
+#else
+    final_target = target;
+#endif
 
     struct pl_frame_mix mix = {0};
     if (frame->current) {
@@ -1852,8 +2267,8 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                     enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
                         ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
                     stats_time_start(p->stats, "osd-blend-update");
-                    update_overlays(p, res, OSD_DRAW_SUB_ONLY,
-                                    rel, &fp->subs, image, mpi,
+                    update_overlays(p, res, OSD_DRAW_SUB_ONLY, rel,
+                                    &fp->subs, image, mpi,
                                     mpi->params.stereo3d, get_ref_luma(p));
                     stats_time_end(p->stats, "osd-blend-update");
                     fp->osd_sync = p->osd_sync;
@@ -1880,8 +2295,21 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     }
 
     // Render frame
+    struct pl_render_params render_params = params;
+#if HAVE_METAL
+    if (use_metal_fx) {
+        // Output effects are applied once at full resolution.
+        render_params.corner_rounding = 0.0f;
+        render_params.transparency = 0.0f;
+        render_params.edge_feather = 0.0f;
+        render_params.dither_params = NULL;
+        render_params.error_diffusion = NULL;
+        render_params.force_dither = false;
+        render_params.disable_dither_gamma_correction = false;
+    }
+#endif
     stats_time_start(p->stats, "render");
-    bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &params);
+    bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &render_params);
     stats_time_end(p->stats, "render");
     if (!render_ok) {
         MP_ERR(p, "Failed rendering frame!\n");
@@ -1889,16 +2317,53 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     }
 
     struct pl_frame ref_frame;
-    pl_frames_infer_mix(p->rr, &mix, &target, &ref_frame);
+    struct pl_color_space video_color = target.color;
+#if HAVE_METAL
+    if (use_metal_fx) {
+        struct pl_frame video_frame = target;
+        struct pl_frame video_ref;
+        pl_frames_infer_mix(p->rr, &mix, &video_frame, &video_ref);
+        video_color = video_frame.color;
+    }
+#endif
+    pl_frames_infer_mix(p->rr, &mix, &final_target, &ref_frame);
+
+#if HAVE_METAL
+    if (use_metal_fx) {
+        stats_time_start(p->stats, "metal-fx");
+        bool upscaled = pl_metal_fx_upscale(p->mfx.fx, gpu,
+                                            p->mfx.in, p->mfx.out);
+        pl_tex present_tex = p->mfx.out;
+        if (!upscaled) {
+            if (!p->metalfx_warned) {
+                MP_WARN(p, "MetalFX upscale failed; falling back to "
+                           "libplacebo scaling.\n");
+                p->metalfx_warned = true;
+            }
+            p->mfx_broken = true;
+            present_tex = p->mfx.in;
+        }
+        apply_crop(&final_target, p->dst, swframe->fbo->params.w,
+                   swframe->fbo->params.h);
+        update_tm_viz(&pars->color_map_params, &final_target);
+        bool present_ok = metal_fx_composite(p, present_tex, &final_target,
+                                             &video_color, &params, !upscaled);
+        stats_time_end(p->stats, "metal-fx");
+        if (!present_ok) {
+            MP_ERR(p, "Failed presenting MetalFX frame!\n");
+            goto done;
+        }
+    }
+#endif
 
     *target_params = (struct mp_image_params){
         .imgfmt_name = swframe->fbo->params.format
                         ? swframe->fbo->params.format->name : NULL,
         .w = mp_rect_w(p->dst),
         .h = mp_rect_h(p->dst),
-        .color = target.color,
-        .repr = target.repr,
-        .rotate = target.rotation,
+        .color = final_target.color,
+        .repr = final_target.repr,
+        .rotate = final_target.rotation,
     };
 
     p->is_interpolated = pts_offset != 0 && mix.num_frames > 1;
@@ -1971,6 +2436,13 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
     pl_gpu gpu = p->gpu;
     pl_tex fbo = NULL;
     args->res = NULL;
+#if HAVE_METAL
+    struct metal_fx_res ss_fx = {0};
+    struct metal_fx_plan fx_plan;
+    bool use_metal_fx = false;
+    struct pl_frame final_target;
+    struct pl_frame video_target = {0};
+#endif
 
     update_options(p);
     struct pl_render_params params = pars->params;
@@ -2111,8 +2583,65 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
     }
 
     apply_crop(&image, src, mpi->params.w, mpi->params.h);
-    apply_crop(&target, dst, fbo->params.w, fbo->params.h);
-    update_tm_viz(&pars->color_map_params, &target);
+
+    struct mp_rect target_dst = dst;
+    int target_dims_w = fbo->params.w;
+    int target_dims_h = fbo->params.h;
+    struct pl_frame *rtarget = &target;
+#if HAVE_METAL
+    if (args->scaled && !p->ra_ctx->opts.want_alpha &&
+        opts->scaler[SCALER_SCALE].kernel.function == SCALER_METALFX &&
+        opts->blend_subs != BLEND_SUBS_YES &&
+        !((params.background == PL_CLEAR_TILES ||
+           params.border == PL_CLEAR_TILES) &&
+          mpi->params.repr.alpha != PL_ALPHA_NONE) &&
+        pl_metal_get(p->gpu) &&
+        metal_fx_plan(p, p->dst, fbo->params.w, fbo->params.h, &fx_plan))
+    {
+        final_target = target;
+        struct pl_frame infer_image = image;
+        pl_frames_infer(p->rr, &infer_image, &final_target);
+
+        struct pl_color_space fx_color = metal_fx_target_color(&target, &params);
+        video_target = target;
+        video_target.color = fx_color;
+        video_target.icc = NULL;
+        video_target.lut = NULL;
+        video_target.lut_type = PL_LUT_UNKNOWN;
+        video_target.overlays = NULL;
+        video_target.num_overlays = 0;
+        struct pl_frame video_image = image;
+        pl_frames_infer(p->rr, &video_image, &video_target);
+
+        pl_fmt fx_primary = pl_find_named_fmt(p->gpu, "rgba16hf");
+        if (metal_fx_res_create(p, &ss_fx, fx_plan.in_w, fx_plan.in_h,
+                                fx_plan.out_w, fx_plan.out_h, fx_primary,
+                                &video_target.color))
+        {
+            use_metal_fx = true;
+            video_target.planes[0].texture = ss_fx.in;
+            video_target.crop = (pl_rect2df){ .x0 = 0, .y0 = 0,
+                                              .x1 = fx_plan.in_w,
+                                              .y1 = fx_plan.in_h };
+            metal_fx_set_repr_bits(&video_target.repr, ss_fx.in->params.format);
+            rtarget = &video_target;
+            target_dst = (struct mp_rect){ 0, 0, fx_plan.in_w, fx_plan.in_h };
+            target_dims_w = fx_plan.in_w;
+            target_dims_h = fx_plan.in_h;
+            MP_VERBOSE(p, "MetalFX screenshot upscaler active: %dx%d -> %dx%d (%s)\n",
+                       fx_plan.in_w, fx_plan.in_h,
+                       fx_plan.out_w, fx_plan.out_h,
+                       ss_fx.in->params.format->name);
+        } else if (!p->metalfx_warned) {
+            MP_WARN(p, "MetalFX spatial upscaler failed to initialize for "
+                       "screenshot; falling back to normal scaling.\n");
+            p->metalfx_warned = true;
+        }
+    }
+#endif
+
+    apply_crop(rtarget, target_dst, target_dims_w, target_dims_h);
+    update_tm_viz(&pars->color_map_params, rtarget);
 
     int osd_flags = 0;
     if (!args->subs)
@@ -2122,8 +2651,11 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
 
     struct frame_priv *fp = mpi->priv;
     if (opts->blend_subs) {
-        float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
-        float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
+        int subs_flags = osd_flags;
+        enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
+            ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
+        float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : rtarget->crop);
+        float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : rtarget->crop);
         float rx = w / pl_rect_w(image.crop);
         float ry = h / pl_rect_h(image.crop);
         struct mp_osd_res res = {
@@ -2135,24 +2667,75 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
             .mb = (image.crop.y1 - p->image_params.h) * ry,
             .display_par = 1.0,
         };
-        enum pl_overlay_coords rel = opts->blend_subs == BLEND_SUBS_VIDEO
-            ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
-        update_overlays(p, res, osd_flags,
-                        rel, &fp->subs, &image, mpi,
+#if HAVE_METAL
+        if (use_metal_fx && opts->blend_subs == BLEND_SUBS_VIDEO) {
+            // OSD stays at full resolution; only subtitles scale with video.
+            int osd_only_flags = OSD_DRAW_OSD_ONLY;
+            if (!args->osd)
+                osd_only_flags |= OSD_DRAW_SUB_ONLY;
+            update_overlays(p, osd, osd_only_flags,
+                            PL_OVERLAY_COORDS_DST_FRAME,
+                            &p->osd_state, &final_target, mpi,
+                            mpi->params.stereo3d, 0);
+            subs_flags = OSD_DRAW_SUB_ONLY;
+            if (!args->subs)
+                subs_flags |= OSD_DRAW_OSD_ONLY;
+        }
+#endif
+        update_overlays(p, res, subs_flags, rel,
+                        &fp->subs, &image, mpi,
                         mpi->params.stereo3d, 0);
         fp->osd_sync = 0;
     } else {
-        // Disable overlays when blend_subs is disabled
+        struct pl_frame *osd_target = rtarget;
+#if HAVE_METAL
+        if (use_metal_fx)
+            osd_target = &final_target;
+#endif
         update_overlays(p, osd, osd_flags, PL_OVERLAY_COORDS_DST_FRAME,
-                        &p->osd_state, &target, mpi,
+                        &p->osd_state, osd_target, mpi,
                         mpi->params.stereo3d, 0);
         image.num_overlays = 0;
     }
 
-    if (!pl_render_image(p->rr, &image, &target, &params)) {
+    struct pl_render_params render_params = params;
+#if HAVE_METAL
+    if (use_metal_fx) {
+        render_params.corner_rounding = 0.0f;
+        render_params.transparency = 0.0f;
+        render_params.edge_feather = 0.0f;
+        render_params.dither_params = NULL;
+        render_params.error_diffusion = NULL;
+        render_params.force_dither = false;
+        render_params.disable_dither_gamma_correction = false;
+    }
+#endif
+    if (!pl_render_image(p->rr, &image, rtarget, &render_params)) {
         MP_ERR(p, "Failed rendering frame!\n");
         goto done;
     }
+
+#if HAVE_METAL
+    if (use_metal_fx) {
+        bool upscaled = pl_metal_fx_upscale(ss_fx.fx, gpu, ss_fx.in, ss_fx.out);
+        pl_tex present_tex = ss_fx.out;
+        if (!upscaled) {
+            if (!p->metalfx_warned) {
+                MP_WARN(p, "MetalFX upscale failed for screenshot; falling "
+                            "back to libplacebo scaling.\n");
+                p->metalfx_warned = true;
+            }
+            present_tex = ss_fx.in;
+        }
+        apply_crop(&final_target, dst, fbo->params.w, fbo->params.h);
+        update_tm_viz(&pars->color_map_params, &final_target);
+        if (!metal_fx_composite(p, present_tex, &final_target,
+                                &video_target.color, &params, !upscaled)) {
+            MP_ERR(p, "Failed presenting MetalFX screenshot frame!\n");
+            goto done;
+        }
+    }
+#endif
 
     args->res = mp_image_alloc(mpfmt, fbo->params.w, fbo->params.h);
     if (!args->res)
@@ -2176,6 +2759,9 @@ void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args)
 
     // fall through
 done:
+#if HAVE_METAL
+    metal_fx_res_destroy(p, &ss_fx);
+#endif
     pl_tex_destroy(gpu, &fbo);
 }
 
@@ -2497,6 +3083,9 @@ void mppl_video_uninit(struct mppl_video *p)
 {
     // Drain any in-flight uploads.
     pl_gpu_finish(p->gpu);
+#if HAVE_METAL
+    metal_fx_release(p);
+#endif
 
     pl_queue_destroy(&p->queue); // destroy this first
     for (int i = 0; i < MP_ARRAY_SIZE(p->osd_state.entries); i++)
@@ -2615,6 +3204,11 @@ static const struct pl_filter_config *map_scaler(struct mppl_video *p,
         scaler_conf_merge(&tmp, &opts->scaler[SCALER_SCALE], unit);
         cfg = &tmp;
     }
+
+    // MetalFX upscales the intermediate itself; use lanczos as fallback when
+    // inactive or unavailable.
+    if (cfg->kernel.function == SCALER_METALFX)
+        return &pl_filter_lanczos;
 
     const char *kernel_name = m_opt_choice_str(cfg->kernel.functions,
                                                cfg->kernel.function);
@@ -2867,6 +3461,10 @@ static void update_render_options(struct mppl_video *p)
 {
     pl_options pars = p->pars;
     const struct gl_video_opts *opts = p->opts_cache->opts;
+#if HAVE_METAL
+    if (opts->scaler[SCALER_SCALE].kernel.function != SCALER_METALFX)
+        metal_fx_release(p);
+#endif
     pars->params.background_color[0] = opts->background_color.r / 255.0;
     pars->params.background_color[1] = opts->background_color.g / 255.0;
     pars->params.background_color[2] = opts->background_color.b / 255.0;

@@ -1,1 +1,2 @@
 add `metal` choice to `--gpu-api` and `--gpu-context`
+add `metalfx` choice to `--scale`
