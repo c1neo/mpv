@@ -37,12 +37,6 @@ struct priv {
     struct ra_tex proxy_tex;
 };
 
-static void mac_metal_swap_buffers(struct ra_ctx *ctx)
-{
-    struct metal_priv *p = ctx->priv;
-    [p->vo_mac swapBuffer];
-}
-
 static void mac_metal_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
 {
     struct metal_priv *p = ctx->priv;
@@ -129,7 +123,6 @@ static bool mac_metal_init(struct ra_ctx *ctx)
     ra_add_native_resource(ctx->ra, "mpmetal_ctx", mctx);
 
     struct ra_ctx_params params = {
-        .swap_buffers = mac_metal_swap_buffers,
         .get_vsync = mac_metal_get_vsync,
         .color_depth = mac_metal_color_depth,
         .check_visible = mac_metal_check_visible,
@@ -238,9 +231,12 @@ static bool sw_submit_frame(struct ra_swapchain *sw,
 static void sw_swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
+    // The libplacebo Metal swapchain owns presentation pacing: CAMetalLayer
+    // display sync paces presents to vsync, nextDrawable() bounds the drawable
+    // pool, and swap_buffers() applies swapchain_depth backpressure. Do not
+    // call MacCommon.swapBuffer() here, or its display-link/timer wait would
+    // throttle the same swap a second time in callback/precise modes.
     pl_swapchain_swap_buffers(p->mctx->swapchain);
-    if (p->params.swap_buffers)
-        p->params.swap_buffers(sw->ctx);
 }
 
 static void sw_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)

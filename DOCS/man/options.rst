@@ -7340,6 +7340,12 @@ them.
     vertical refresh rate.
     macOS and Vulkan (macvk) only.
 
+    With the native Metal backend, presentation pacing is owned by the swapchain
+    (CAMetalLayer display sync and ``--swapchain-depth``), so callback and precise
+    do not add a second display-link/timer wait. The timer modes still select
+    display-link timing and vsync reporting; explicit callback/precise pacing
+    applies to macvk.
+
     ``<timer>`` can be one of the following:
 
     :callback: Syncs to the CVDisplayLink callback

@@ -89,6 +89,10 @@ class MacCommon: Common {
         }
     }
 
+    // Explicit CVDisplayLink/timer pacing. Only used by backends whose
+    // swapchain does not already pace presentation (MoltenVK macvk); the
+    // native Metal context delegates pacing to its libplacebo/CAMetalLayer
+    // swapchain and does not call this.
     @objc func swapBuffer() {
         if option.mac.macos_render_timer > RENDER_TIMER_SYSTEM {
             swapLock.lock()
