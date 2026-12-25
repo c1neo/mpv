@@ -24,6 +24,12 @@ struct ra;
 struct ra_ctx;
 struct ra_tex;
 
+enum gpu_recover_result {
+    GPU_RECOVER_NONE = 0,   // no recoverable error observed
+    GPU_RECOVER_RECOVERED,  // real recoverable error(s) reconciled
+    GPU_RECOVER_FAILED,     // unrecoverable GPU failure
+};
+
 struct gpu_ctx {
     struct mp_log *log;
     struct ra_ctx *ra_ctx;
@@ -38,6 +44,16 @@ struct gpu_ctx {
     bool owns_gpu;
     bool owns_swapchain;
 
+    // Optional backend hooks for GPU recovery and dynamic swapchain lookup.
+    // Unrecoverable failures stay failed.
+    enum gpu_recover_result (*recover_gpu)(struct gpu_ctx *ctx,
+                                           const char *reason);
+    enum gpu_recover_result (*take_recovery)(struct gpu_ctx *ctx,
+                                             const char *reason);
+    bool (*gpu_failed)(struct gpu_ctx *ctx);
+    pl_swapchain (*get_swapchain)(struct gpu_ctx *ctx);
+
+    // Backend-private borrow (Metal: struct mpmetal_ctx *).
     void *priv;
 };
 
@@ -45,6 +61,11 @@ struct gpu_ctx {
 struct gpu_ctx *gpu_ctx_create(struct mp_log *log, struct ra_ctx *ra_ctx, bool probing);
 bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth);
 pl_swapchain gpu_ctx_get_swapchain(struct gpu_ctx *ctx);
+bool gpu_ctx_is_failed(struct gpu_ctx *ctx);
+enum gpu_recover_result gpu_ctx_recover(struct gpu_ctx *ctx,
+                                        const char *reason);
+enum gpu_recover_result gpu_ctx_take_recovery(struct gpu_ctx *ctx,
+                                              const char *reason);
 void gpu_ctx_colorspace_hint(struct gpu_ctx *ctx,
                              const struct pl_color_space *hint);
 bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h);

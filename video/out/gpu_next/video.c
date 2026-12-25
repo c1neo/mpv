@@ -2947,6 +2947,34 @@ void mppl_video_flush(struct mppl_video *p)
     slot_uninit(p, &p->el_hwdec);
 }
 
+// Invalidate cached GPU state after recovering from a failed Metal generation.
+void mppl_video_recover(struct mppl_video *p)
+{
+    // Remap queued frames and release hwdec mappings from the failed gen.
+    mppl_video_flush(p);
+
+    // Release all renderer-owned GPU resources: mixer cache, FBOs, shader
+    // objects and dispatch passes; also clears renderer error state.
+    pl_renderer_reset(p->rr);
+    p->flush_cache = false;
+
+    // OSD and subtitle textures from the failed generation are terminal.
+    for (int i = 0; i < MP_ARRAY_SIZE(p->osd_state.entries); i++) {
+        struct osd_entry *entry = &p->osd_state.entries[i];
+        pl_tex_destroy(p->gpu, &entry->tex);
+        entry->change_id = 0;
+    }
+    p->osd_state.num_overlays = 0;
+    for (int i = 0; i < p->num_sub_tex; i++)
+        pl_tex_destroy(p->gpu, &p->sub_tex[i]);
+    p->num_sub_tex = 0;
+    p->osd_sync++;
+
+#if HAVE_METAL
+    metal_fx_release(p);
+#endif
+}
+
 void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *perf)
 {
     copy_frame_info_to_mp(&p->perf_fresh, &perf->fresh, &p->hwdec.perf, &p->sw_upload_perf);

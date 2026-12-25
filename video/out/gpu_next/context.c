@@ -55,6 +55,45 @@
 #include "video/out/vulkan/context.h"
 #endif
 
+#if HAVE_METAL
+static enum gpu_recover_result map_metal_recovery(
+    enum mpmetal_recover_result res)
+{
+    switch (res) {
+    case MPMETAL_RECOVER_RECOVERED:
+        return GPU_RECOVER_RECOVERED;
+    case MPMETAL_RECOVER_FAILED:
+        return GPU_RECOVER_FAILED;
+    default:
+        return GPU_RECOVER_NONE;
+    }
+}
+
+static enum gpu_recover_result recover_metal(struct gpu_ctx *ctx,
+                                             const char *reason)
+{
+    return map_metal_recovery(mpmetal_ctx_recover(ctx->priv, reason));
+}
+
+static enum gpu_recover_result take_recovery_metal(struct gpu_ctx *ctx,
+                                                   const char *reason)
+{
+    return map_metal_recovery(mpmetal_ctx_take_recovery(ctx->priv, reason));
+}
+
+static bool failed_metal(struct gpu_ctx *ctx)
+{
+    struct mpmetal_ctx *mctx = ctx->priv;
+    return !mctx || mctx->failed;
+}
+
+static pl_swapchain get_swapchain_metal(struct gpu_ctx *ctx)
+{
+    struct mpmetal_ctx *mctx = ctx->priv;
+    return mctx ? mctx->swapchain : NULL;
+}
+#endif
+
 static bool create_gpu(struct gpu_ctx *ctx, bool probing)
 {
 #if HAVE_METAL
@@ -63,6 +102,11 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
         // Borrowed from the Metal ra_ctx, which owns and destroys them.
         ctx->pllog = mctx->pllog;
         ctx->gpu = mctx->gpu;
+        ctx->priv = mctx;
+        ctx->recover_gpu = recover_metal;
+        ctx->take_recovery = take_recovery_metal;
+        ctx->gpu_failed = failed_metal;
+        ctx->get_swapchain = get_swapchain_metal;
         return true;
     }
 #endif
@@ -151,9 +195,10 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
 #if HAVE_METAL
     struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
     if (mctx) {
-        // Borrowed from the Metal ra_ctx, which owns and destroys it.
-        ctx->swapchain = mctx->swapchain;
-        return ctx->swapchain != NULL;
+        // Metal ra_ctx owns the swapchain; it may be recreated, so never
+        // cache the pointer here. gpu_ctx_get_swapchain() resolves the
+        // current swapchain.
+        return mctx->swapchain != NULL;
     }
 #endif
 
@@ -205,12 +250,44 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
 
 pl_swapchain gpu_ctx_get_swapchain(struct gpu_ctx *ctx)
 {
-#if HAVE_METAL
-    struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
-    if (mctx)
-        ctx->swapchain = mctx->swapchain;
-#endif
-    return ctx->swapchain;
+    if (!ctx)
+        return NULL;
+    return ctx->get_swapchain ? ctx->get_swapchain(ctx) : ctx->swapchain;
+}
+
+bool gpu_ctx_is_failed(struct gpu_ctx *ctx)
+{
+    if (!ctx)
+        return true;
+    if (ctx->gpu_failed)
+        return ctx->gpu_failed(ctx);
+    return false;
+}
+
+enum gpu_recover_result gpu_ctx_recover(struct gpu_ctx *ctx,
+                                        const char *reason)
+{
+    if (!ctx || !ctx->gpu)
+        return GPU_RECOVER_FAILED;
+
+    if (ctx->recover_gpu)
+        return ctx->recover_gpu(ctx, reason);
+
+    return pl_gpu_is_failed(ctx->gpu) ? GPU_RECOVER_FAILED
+                                      : GPU_RECOVER_NONE;
+}
+
+enum gpu_recover_result gpu_ctx_take_recovery(struct gpu_ctx *ctx,
+                                              const char *reason)
+{
+    if (!ctx || !ctx->gpu || gpu_ctx_is_failed(ctx))
+        return GPU_RECOVER_FAILED;
+
+    if (ctx->take_recovery)
+        return ctx->take_recovery(ctx, reason);
+
+    return pl_gpu_is_failed(ctx->gpu) ? GPU_RECOVER_FAILED
+                                      : GPU_RECOVER_NONE;
 }
 
 void gpu_ctx_colorspace_hint(struct gpu_ctx *ctx,

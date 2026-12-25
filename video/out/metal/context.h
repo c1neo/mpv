@@ -24,8 +24,15 @@
 
 #include "video/out/gpu/context.h"
 
+enum mpmetal_recover_result {
+    MPMETAL_RECOVER_NONE = 0, // no recoverable error observed, GPU usable
+    MPMETAL_RECOVER_RECOVERED, // real recoverable error(s) reconciled
+    MPMETAL_RECOVER_FAILED,    // unrecoverable GPU failure
+};
+
 // Shared struct used to hold metal context information
 struct mpmetal_ctx {
+    struct mp_log *log;
     pl_log pllog;
     pl_metal metal;
     pl_gpu gpu; // points to metal->gpu for convenience
@@ -38,10 +45,25 @@ struct mpmetal_ctx {
     struct pl_color_space last_hint;
     bool have_last_hint;
     bool hint_reset;
+    bool failed; // unrecoverable GPU failure; stop retrying
 };
 
 // May be called on a ra_ctx of any type.
 struct mpmetal_ctx *ra_metal_ctx_get(struct ra_ctx *ctx);
+
+// Attempt to recover from a GPU failure, waiting for latent errors. On
+// unrecoverable errors the swapchain is destroyed and the context is marked
+// failed. Cache invalidation of renderer state is the caller's responsibility:
+// vo_gpu_next calls mppl_video_recover(), while vo_gpu's gl_video/RA state is
+// not currently invalidated after a recoverable Metal error.
+enum mpmetal_recover_result mpmetal_ctx_recover(struct mpmetal_ctx *mctx,
+                                                 const char *reason);
+
+// Non-blocking frame-boundary query/consume for real recoverable command-
+// buffer errors reconciled at the Metal boundary. Same failure handling and
+// renderer-state caveat as mpmetal_ctx_recover().
+enum mpmetal_recover_result mpmetal_ctx_take_recovery(struct mpmetal_ctx *mctx,
+                                                       const char *reason);
 
 // Remember and apply a colorspace hint, including NULL to reset it.
 void ra_metal_ctx_set_colorspace_hint(struct mpmetal_ctx *mctx,

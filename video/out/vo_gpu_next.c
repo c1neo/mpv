@@ -38,12 +38,17 @@ struct priv {
     struct gpu_ctx *context;
     struct mppl_video *renderer;
     bool frame_pending;
+    bool render_failed;
+    bool gpu_reset_done;
     struct mp_image_params target_params;
 };
 
 static bool set_colorspace_hint(struct priv *p, struct pl_color_space *hint)
 {
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+    pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
+    if (!plsw || gpu_ctx_is_failed(p->context))
+        return false;
 
     struct mp_image_params params = {
         .color = hint ? *hint : pl_color_space_srgb,
@@ -69,6 +74,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct priv *p = vo->priv;
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
 
+    if (gpu_ctx_is_failed(p->context))
+        return VO_FALSE;
+    pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
+    if (!plsw)
+        return VO_FALSE;
+
     struct pl_color_space display_csp = {0};
     // TODO: Implement this for all backends
     if (sw->fns->target_csp)
@@ -85,11 +96,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         external_params = set_colorspace_hint(p, NULL);
     }
 
+    p->render_failed = false;
+
     struct pl_swapchain_frame swframe;
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
-    pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
-    if (!should_draw || !plsw || !pl_swapchain_start_frame(plsw, &swframe)) {
+    if (!should_draw || !pl_swapchain_start_frame(plsw, &swframe)) {
         mppl_video_skip_frame(p->renderer, frame);
+        enum gpu_recover_result res =
+            gpu_ctx_take_recovery(p->context, "starting a frame");
+        if (res == GPU_RECOVER_RECOVERED) {
+            mppl_video_recover(p->renderer);
+            p->gpu_reset_done = true;
+            vo->want_redraw = true;
+        }
         return VO_FALSE;
     }
 
@@ -102,6 +121,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                                       hint_mode == MPPL_VIDEO_HINT_NONE ? NULL : &hint,
                                       &target_params);
     p->frame_pending = true;
+    p->render_failed = !ok;
     if (!ok)
         return VO_TRUE;
 
@@ -122,18 +142,69 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 static void flip_page(struct vo *vo)
 {
     struct priv *p = vo->priv;
-    bool submitted = false;
+    pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
+    if (gpu_ctx_is_failed(p->context) || !plsw) {
+        p->frame_pending = false;
+        p->render_failed = false;
+        return;
+    }
 
+    bool submit_ok = true;
+    bool submitted = false;
     if (p->frame_pending) {
-        pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
-        if (!plsw || !pl_swapchain_submit_frame(plsw))
+        submit_ok = pl_swapchain_submit_frame(plsw);
+        if (!submit_ok)
             MP_ERR(vo, "Failed presenting frame!\n");
         else
             submitted = true;
         p->frame_pending = false;
     }
 
+    const char *reason = NULL;
+    if (!submit_ok) {
+        reason = "presenting a frame";
+    } else if (p->render_failed) {
+        reason = "rendering a frame";
+    }
+    p->render_failed = false;
+
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->context, "presenting a frame");
+    if (res == GPU_RECOVER_NONE && reason)
+        res = gpu_ctx_recover(p->context, reason);
+
+    if (res == GPU_RECOVER_RECOVERED) {
+        // Always reset on each real recovery, even consecutive ones.
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        vo->want_redraw = true;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+    } else if (reason) {
+        // Non-GPU render/present failure: reset once per failure episode.
+        if (!p->gpu_reset_done) {
+            mppl_video_recover(p->renderer);
+            p->gpu_reset_done = true;
+            vo->want_redraw = true;
+        }
+    } else {
+        p->gpu_reset_done = false;
+    }
+
+    if (gpu_ctx_is_failed(p->context))
+        return;
+
     gpu_ctx_swap_buffers(p->context, submitted);
+
+    // Pick up recoverable errors that surfaced during the swap/present step.
+    res = gpu_ctx_take_recovery(p->context, "presenting a frame");
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        vo->want_redraw = true;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+    }
 }
 
 static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
@@ -183,12 +254,9 @@ static void resize(struct vo *vo)
 static int reconfig(struct vo *vo, struct mp_image_params *params)
 {
     struct priv *p = vo->priv;
-    if (!p->ra_ctx->fns->reconfig(p->ra_ctx)) {
-        gpu_ctx_get_swapchain(p->context);
+    if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
         return -1;
-    }
 
-    gpu_ctx_get_swapchain(p->context);
     if (params)
         mppl_video_config(p->renderer, params);
     resize(vo);
@@ -222,9 +290,27 @@ static bool update_auto_profile(struct priv *p, int *events)
     return false;
 }
 
+static bool check_gpu_recovery(struct priv *p, struct vo *vo,
+                               const char *reason)
+{
+    enum gpu_recover_result res = gpu_ctx_take_recovery(p->context, reason);
+    if (res == GPU_RECOVER_FAILED)
+        return false;
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        vo->want_redraw = true;
+    }
+    return true;
+}
+
 static int control(struct vo *vo, uint32_t request, void *data)
 {
     struct priv *p = vo->priv;
+
+    if (request != VOCTRL_SCREENSHOT &&
+        !check_gpu_recovery(p, vo, "handling a control request"))
+        return VO_ERROR;
 
     switch (request) {
     case VOCTRL_SET_PANSCAN:
@@ -246,7 +332,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         p->ra_ctx->opts.want_alpha = mppl_video_want_alpha(p->renderer);
         if (p->ra_ctx->fns->update_render_opts)
             p->ra_ctx->fns->update_render_opts(p->ra_ctx);
-        bool ok = gpu_ctx_get_swapchain(p->context);
+        bool ok = gpu_ctx_get_swapchain(p->context) != NULL;
         vo->want_redraw = true;
 
         // Also re-query the auto profile, in case `update_render_options`
@@ -255,6 +341,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
         int events = 0;
         update_auto_profile(p, &events);
         vo_event(vo, events);
+        if (!check_gpu_recovery(p, vo, "handling a control request"))
+            return VO_ERROR;
         return ok ? VO_TRUE : VO_ERROR;
     }
 
@@ -266,9 +354,37 @@ static int control(struct vo *vo, uint32_t request, void *data)
         mppl_video_perfdata(p->renderer, data);
         return true;
 
-    case VOCTRL_SCREENSHOT:
-        mppl_video_screenshot(p->renderer, data);
-        return true;
+    case VOCTRL_SCREENSHOT: {
+        struct voctrl_screenshot *args = data;
+        enum gpu_recover_result res =
+            gpu_ctx_take_recovery(p->context, "taking a screenshot");
+        if (res == GPU_RECOVER_FAILED)
+            return VO_ERROR;
+        if (res == GPU_RECOVER_RECOVERED) {
+            mppl_video_recover(p->renderer);
+            p->gpu_reset_done = true;
+            vo->want_redraw = true;
+            // The frame queue was just flushed; the old frame is gone.
+            return VO_ERROR;
+        }
+
+        mppl_video_screenshot(p->renderer, args);
+        res = gpu_ctx_take_recovery(p->context, "taking a screenshot");
+        if (res == GPU_RECOVER_FAILED) {
+            TA_FREEP(&args->res);
+            p->gpu_reset_done = false;
+            return VO_ERROR;
+        }
+        if (res == GPU_RECOVER_RECOVERED) {
+            mppl_video_recover(p->renderer);
+            p->gpu_reset_done = true;
+            vo->want_redraw = true;
+            // Discard a screenshot affected by the failed generation.
+            TA_FREEP(&args->res);
+            return VO_ERROR;
+        }
+        return args->res ? VO_TRUE : VO_ERROR;
+    }
 
     case VOCTRL_EXTERNAL_RESIZE:
         return reconfig(vo, NULL) < 0 ? VO_ERROR : VO_TRUE;
@@ -280,7 +396,6 @@ static int control(struct vo *vo, uint32_t request, void *data)
 
     int events = 0;
     int r = p->ra_ctx->fns->control(p->ra_ctx, &events, request, data);
-    gpu_ctx_get_swapchain(p->context);
     if (events & VO_EVENT_ICC_PROFILE_CHANGED) {
         if (update_auto_profile(p, &events))
             vo->want_redraw = true;
@@ -290,6 +405,9 @@ static int control(struct vo *vo, uint32_t request, void *data)
     if (events & VO_EVENT_EXPOSE)
         vo->want_redraw = true;
     vo_event(vo, events);
+
+    if (!check_gpu_recovery(p, vo, "handling a control request"))
+        return VO_ERROR;
 
     return r;
 }

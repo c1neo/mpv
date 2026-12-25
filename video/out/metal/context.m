@@ -318,7 +318,7 @@ static bool mac_metal_create_swapchain(struct ra_ctx *ctx, bool alpha,
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
-    if (mctx->swapchain)
+    if (mctx->failed || mctx->swapchain)
         return false;
 
     struct pl_metal_display_info display_info;
@@ -395,6 +395,8 @@ static bool mac_metal_swapchain_needs_update(struct metal_priv *p, bool alpha,
 static bool mac_metal_apply_config(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv;
+    if (p->mctx.failed)
+        return false;
     m_config_cache_update(p->opts_cache);
     bool alpha = ctx->opts.want_alpha;
     bool present_feedback = mac_metal_want_feedback(p);
@@ -419,6 +421,8 @@ static bool mac_metal_update_display(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
+    if (mctx->failed)
+        return false;
 
     uint32_t display_id = 0;
     struct pl_metal_display_info display_info = {0};
@@ -475,11 +479,87 @@ static void mac_metal_cleanup(struct ra_ctx *ctx)
     }
 }
 
+static enum mpmetal_recover_result mpmetal_ctx_fail(struct mpmetal_ctx *mctx,
+                                                     const char *reason)
+{
+    if (!mctx->failed) {
+        mctx->failed = true;
+        // Destroying the swapchain discards any active frame without
+        // presenting it and releases its drawable.
+        pl_swapchain_destroy(&mctx->swapchain);
+        mp_err(mctx->log, "Metal: unrecoverable GPU failure while %s; "
+               "stopping video output.\n", reason);
+    }
+    return MPMETAL_RECOVER_FAILED;
+}
+
+enum mpmetal_recover_result mpmetal_ctx_recover(struct mpmetal_ctx *mctx,
+                                                 const char *reason)
+{
+    if (!mctx || mctx->failed || !mctx->metal || !mctx->gpu)
+        return MPMETAL_RECOVER_FAILED;
+
+    bool recovered = false;
+    if (!pl_metal_recover_ex(mctx->metal, &recovered))
+        return mpmetal_ctx_fail(mctx, reason);
+
+    if (recovered) {
+        mp_warn(mctx->log, "Metal: recovered from GPU error while %s.\n",
+                reason);
+        return MPMETAL_RECOVER_RECOVERED;
+    }
+
+    // pl_metal_recover_ex() also succeeds on a healthy GPU. Don't claim a
+    // recovery happened when no error was reported.
+    return MPMETAL_RECOVER_NONE;
+}
+
+enum mpmetal_recover_result mpmetal_ctx_take_recovery(struct mpmetal_ctx *mctx,
+                                                       const char *reason)
+{
+    if (!mctx || mctx->failed || !mctx->metal || !mctx->gpu)
+        return MPMETAL_RECOVER_FAILED;
+
+    switch (pl_metal_take_recovery(mctx->metal)) {
+    case PL_METAL_RECOVERY_FAILED:
+        return mpmetal_ctx_fail(mctx, reason);
+    case PL_METAL_RECOVERY_RECOVERED:
+        mp_warn(mctx->log, "Metal: recovered from GPU error while %s.\n",
+                reason);
+        return MPMETAL_RECOVER_RECOVERED;
+    default:
+        return MPMETAL_RECOVER_NONE;
+    }
+}
+
+// Reconcile/query Metal error state without consuming pending recoverable
+// status; shared RA wrappers must leave RECOVERED status for gpu-next.
+static bool mpmetal_ctx_check_failed(struct mpmetal_ctx *mctx,
+                                     const char *reason, bool wait)
+{
+    if (!mctx || mctx->failed || !mctx->metal || !mctx->gpu)
+        return true;
+    if (wait) {
+        if (!pl_metal_recover(mctx->metal)) {
+            mpmetal_ctx_fail(mctx, reason);
+            return true;
+        }
+        return false;
+    }
+    if (pl_gpu_is_failed(mctx->gpu)) {
+        mpmetal_ctx_fail(mctx, reason);
+        return true;
+    }
+    return false;
+}
+
 static bool mac_metal_init(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv = talloc_zero(ctx, struct metal_priv);
     struct mpmetal_ctx *mctx = &p->mctx;
     int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
+
+    mctx->log = ctx->log;
 
     p->opts_cache = m_config_cache_alloc(ctx, ctx->global, &metal_conf);
     p->opts = p->opts_cache->opts;
@@ -588,6 +668,9 @@ static bool sw_start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
     struct priv *p = sw->priv;
     struct pl_swapchain_frame frame;
 
+    if (p->mctx->failed)
+        return false;
+
     bool visible = true;
     if (p->params.check_visible)
         visible = p->params.check_visible(sw->ctx);
@@ -597,10 +680,23 @@ static bool sw_start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
         return visible;
 
     if (!p->mctx->swapchain ||
-        !pl_swapchain_start_frame(p->mctx->swapchain, &frame))
+        !pl_swapchain_start_frame(p->mctx->swapchain, &frame)) {
+        mpmetal_ctx_check_failed(p->mctx, "starting a frame", false);
         return false;
-    if (!mppl_wrap_tex(sw->ctx->ra, frame.fbo, &p->proxy_tex))
+    }
+    if (!mppl_wrap_tex(sw->ctx->ra, frame.fbo, &p->proxy_tex)) {
+        MP_ERR(sw->ctx, "Metal: failed wrapping swapchain frame; "
+               "recreating swapchain.\n");
+        p->proxy_tex = (struct ra_tex){0};
+        // Metal holds a frame lock from start_frame until submit_frame.
+        // Destroying the swapchain discards the active frame without
+        // presenting it and releases the frame lock.
+        struct metal_priv *mp = sw->ctx->priv;
+        if (!mac_metal_recreate_swapchain(sw->ctx, sw->ctx->opts.want_alpha,
+                                          mac_metal_want_feedback(mp)))
+            mpmetal_ctx_fail(p->mctx, "recreating the swapchain");
         return false;
+    }
 
     *out_fbo = (struct ra_fbo) {
         .tex = &p->proxy_tex,
@@ -614,16 +710,23 @@ static bool sw_submit_frame(struct ra_swapchain *sw,
                             const struct vo_frame *frame)
 {
     struct priv *p = sw->priv;
+    if (p->mctx->failed)
+        return false;
     bool ok = p->mctx->swapchain &&
               pl_swapchain_submit_frame(p->mctx->swapchain);
     ra_metal_ctx_note_submit(sw->ctx, ok);
-    return ok;
+    bool failed = mpmetal_ctx_check_failed(p->mctx, "presenting a frame",
+                                            !ok);
+    return ok && !failed;
 }
 
 static void sw_swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
     struct metal_priv *mp = sw->ctx->priv;
+    if (p->mctx->failed)
+        return;
+
     uint64_t flip = mp->next_flip++;
 
     if (mp->swapchain_present_feedback) {
@@ -637,8 +740,10 @@ static void sw_swap_buffers(struct ra_swapchain *sw)
     // pool, and swap_buffers() applies swapchain_depth backpressure. Do not
     // call MacCommon.swapBuffer() here, or its display-link/timer wait would
     // throttle the same swap a second time in callback/precise modes.
-    if (p->mctx->swapchain)
+    if (p->mctx->swapchain) {
         pl_swapchain_swap_buffers(p->mctx->swapchain);
+        mpmetal_ctx_check_failed(p->mctx, "presenting a frame", false);
+    }
 }
 
 static void sw_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
@@ -664,7 +769,7 @@ static bool resize(struct ra_ctx *ctx)
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
 
-    if (!p->vo_mac.window)
+    if (mctx->failed || !p->vo_mac.window)
         return false;
 
     CGSize size = p->vo_mac.window.framePixel.size;
@@ -693,7 +798,12 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
                              void *arg)
 {
     struct metal_priv *p = ctx->priv;
+    struct mpmetal_ctx *mctx = &p->mctx;
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
+
+    if (mpmetal_ctx_check_failed(mctx, "handling a control request", false))
+        return VO_ERROR;
+
     bool ok = true;
 
     if (request == VOCTRL_CHECK_EVENTS && !mac_metal_apply_config(ctx))

@@ -28,6 +28,7 @@ struct priv {
     struct libmpv_gpu_context *context;
     struct gpu_ctx *gpu_ctx;
     struct mppl_video *renderer;
+    bool gpu_reset_done;
 
     // From MPV_RENDER_PARAM_ICC_PROFILE
     bstr icc_profile;
@@ -184,12 +185,35 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     // There is no display to take a color space from and none to hint one to.
     mppl_video_begin_frame(p->renderer, frame, (struct pl_color_space){0}, 0);
     struct mp_image_params target_params;
-    mppl_video_render_frame(p->renderer, frame, &target, depth, NULL, &target_params);
+    bool ok = mppl_video_render_frame(p->renderer, frame, &target, depth, NULL,
+                                      &target_params);
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
+    if (res == GPU_RECOVER_NONE && !ok)
+        res = gpu_ctx_recover(p->gpu_ctx, "rendering a frame");
+
+    if (res == GPU_RECOVER_RECOVERED) {
+        // Always reset on each real recovery, even consecutive ones.
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        err = MPV_ERROR_GENERIC;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+        err = MPV_ERROR_GENERIC;
+    } else if (!ok) {
+        if (!p->gpu_reset_done) {
+            mppl_video_recover(p->renderer);
+            p->gpu_reset_done = true;
+        }
+        err = MPV_ERROR_GENERIC;
+    } else {
+        p->gpu_reset_done = false;
+    }
 
     gpu_ctx_unwrap_ra_tex(gpu, ra, &fbo);
     p->context->fns->done_frame(p->context, frame->display_synced);
 
-    return 0;
+    return err;
 }
 
 static struct mp_image *get_image(struct render_backend *ctx, int imgfmt,
@@ -206,6 +230,9 @@ static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
     struct priv *p = ctx->priv;
 
     mppl_video_screenshot(p->renderer, args);
+    if (gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot") ==
+        GPU_RECOVER_RECOVERED)
+        mppl_video_recover(p->renderer);
 }
 
 static void perfdata(struct render_backend *ctx,

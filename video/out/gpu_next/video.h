@@ -80,5 +80,6 @@ void mppl_video_set_paused(struct mppl_video *p, bool paused);
 bool mppl_video_showing_interpolated_frame(struct mppl_video *p);
 void mppl_video_reset(struct mppl_video *p);
 void mppl_video_flush(struct mppl_video *p);
+void mppl_video_recover(struct mppl_video *p);
 void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *perf);
 void mppl_video_screenshot(struct mppl_video *p, struct voctrl_screenshot *args);
