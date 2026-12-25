@@ -134,16 +134,39 @@ static void resize(struct render_backend *ctx, struct mp_rect *src,
     mppl_video_resize(p->renderer, *src, *dst, *osd);
 }
 
+// Reconcile pending GPU recovery before touching the renderer or wrapping
+// an FBO. Returns 0 when the caller may proceed. On recoverable errors the
+// failed generation is discarded and the caller retries; unrecoverable
+// failures keep the context failed so later calls never touch the dead GPU.
+static int reconcile_gpu_recovery(struct priv *p, const char *reason)
+{
+    if (gpu_ctx_is_failed(p->gpu_ctx))
+        return MPV_ERROR_GENERIC;
+
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, reason);
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        return MPV_ERROR_GENERIC;
+    } else if (res == GPU_RECOVER_FAILED) {
+        p->gpu_reset_done = false;
+        return MPV_ERROR_GENERIC;
+    }
+    return 0;
+}
+
 static int get_target_size(struct render_backend *ctx, mpv_render_param *params,
                            int *out_w, int *out_h)
 {
     struct priv *p = ctx->priv;
 
-    if (gpu_ctx_is_failed(p->gpu_ctx))
-        return MPV_ERROR_GENERIC;
+    int err = reconcile_gpu_recovery(p, "getting target size");
+    if (err < 0)
+        return err;
 
     struct ra_tex *tex;
-    int err = p->context->fns->wrap_fbo(p->context, params, &tex);
+    err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
         return err;
     *out_w = tex->params.w;
@@ -155,25 +178,14 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
                   struct vo_frame *frame)
 {
     struct priv *p = ctx->priv;
+    int err = reconcile_gpu_recovery(p, "rendering a frame");
+    if (err < 0)
+        return err;
+
     struct ra *ra = p->context->ra_ctx->ra;
     pl_gpu gpu = p->gpu_ctx->gpu;
-
-    if (gpu_ctx_is_failed(p->gpu_ctx))
-        return MPV_ERROR_GENERIC;
-
-    enum gpu_recover_result res =
-        gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
-    if (res == GPU_RECOVER_RECOVERED) {
-        mppl_video_recover(p->renderer);
-        p->gpu_reset_done = true;
-        return MPV_ERROR_GENERIC;
-    } else if (res == GPU_RECOVER_FAILED) {
-        p->gpu_reset_done = false;
-        return MPV_ERROR_GENERIC;
-    }
-
     struct ra_tex *tex;
-    int err = p->context->fns->wrap_fbo(p->context, params, &tex);
+    err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
         return err;
 
@@ -204,7 +216,8 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     struct mp_image_params target_params;
     bool ok = mppl_video_render_frame(p->renderer, frame, &target, depth, NULL,
                                       &target_params);
-    res = gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, "rendering a frame");
     if (res == GPU_RECOVER_NONE && !ok)
         res = gpu_ctx_recover(p->gpu_ctx, "rendering a frame");
 
@@ -247,18 +260,12 @@ static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
 
     args->res = NULL;
 
-    enum gpu_recover_result res =
-        gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot");
-    if (res == GPU_RECOVER_FAILED)
+    if (reconcile_gpu_recovery(p, "taking a screenshot") < 0)
         return;
-    if (res == GPU_RECOVER_RECOVERED) {
-        mppl_video_recover(p->renderer);
-        p->gpu_reset_done = true;
-        return;
-    }
 
     mppl_video_screenshot(p->renderer, args);
-    res = gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot");
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot");
     if (res == GPU_RECOVER_FAILED) {
         TA_FREEP(&args->res);
         p->gpu_reset_done = false;
