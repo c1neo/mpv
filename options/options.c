@@ -104,6 +104,7 @@ extern const struct m_sub_options spirv_conf;
 extern const struct m_sub_options d3d11_conf;
 extern const struct m_sub_options d3d11va_conf;
 extern const struct m_sub_options angle_conf;
+extern const struct m_sub_options metal_conf;
 extern const struct m_sub_options macos_conf;
 extern const struct m_sub_options wayland_conf;
 extern const struct m_sub_options wingl_conf;
@@ -980,6 +981,10 @@ static const m_option_t mp_opts[] = {
 
 #if HAVE_EGL_ANGLE_WIN32
     {"", OPT_SUBSTRUCT(angle_opts, angle_conf)},
+#endif
+
+#if HAVE_METAL
+    {"", OPT_SUBSTRUCT(metal_opts, metal_conf)},
 #endif
 
 #if HAVE_COCOA

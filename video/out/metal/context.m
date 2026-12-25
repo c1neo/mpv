@@ -18,8 +18,10 @@
 #include "osdep/mac/compat.h"
 
 #include <dispatch/dispatch.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "options/m_config.h"
 #include "video/out/gpu/context.h"
 #include "video/out/placebo/ra_pl.h"
 #include "video/out/placebo/utils.h"
@@ -27,9 +29,38 @@
 
 #include "context.h"
 
+struct metal_opts {
+    int color_bits;
+    bool disable_10bit_sdr;
+};
+
+#define OPT_BASE_STRUCT struct metal_opts
+const struct m_sub_options metal_conf = {
+    .opts = (const struct m_option[]) {
+        {"metal-color-bits", OPT_CHOICE(color_bits,
+            {"auto", 0},
+            {"8", 8},
+            {"10", 10},
+            {"16", 16}),
+            .flags = UPDATE_VO,
+        },
+        {"metal-disable-10bit-sdr", OPT_BOOL(disable_10bit_sdr),
+            .flags = UPDATE_VO,
+        },
+        {0}
+    },
+    .defaults = &(const struct metal_opts) {
+        .color_bits = 0,
+        .disable_10bit_sdr = false,
+    },
+    .size = sizeof(struct metal_opts),
+};
+
 struct metal_priv {
     struct mpmetal_ctx mctx;
     MacCommon *vo_mac;
+    struct m_config_cache *opts_cache;
+    struct metal_opts *opts;
 };
 
 struct priv {
@@ -84,7 +115,22 @@ static void mac_metal_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
 
 static int mac_metal_color_depth(struct ra_ctx *ctx)
 {
-    return 0;
+    struct metal_priv *p = ctx->priv;
+    if (!p || !p->vo_mac.layer)
+        return 0;
+
+    switch (p->vo_mac.layer.pixelFormat) {
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+        return 8;
+    case MTLPixelFormatBGR10A2Unorm:
+    case MTLPixelFormatRGB10A2Unorm:
+        return 10;
+    case MTLPixelFormatRGBA16Float:
+        return 16;
+    default:
+        return 0;
+    }
 }
 
 static bool mac_metal_check_visible(struct ra_ctx *ctx)
@@ -103,19 +149,44 @@ struct mpmetal_ctx *ra_metal_ctx_get(struct ra_ctx *ctx)
 
 static const struct ra_swapchain_fns metal_swapchain;
 
+static struct pl_metal_display_info
+metal_effective_display_info(struct metal_priv *p,
+                             const struct pl_metal_display_info *probed)
+{
+    struct pl_metal_display_info info = *probed;
+    // These policies prefer SDR output; don't let the implicit HDR/EDR
+    // display fallback promote SDR content to 10-bit HDR behind their back.
+    if (p->opts->color_bits == 8 || p->opts->disable_10bit_sdr)
+        info.hdr = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED;
+    return info;
+}
+
+static const struct pl_metal_display_info *
+metal_swapchain_display_info(struct metal_priv *p)
+{
+    struct mpmetal_ctx *mctx = &p->mctx;
+    if (!display_info_complete(&mctx->display_info))
+        return NULL;
+
+    mctx->swapchain_display_info =
+        metal_effective_display_info(p, &mctx->display_info);
+    return &mctx->swapchain_display_info;
+}
+
 static pl_swapchain metal_create_swapchain(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
 
-    struct pl_metal_swapchain_params params = *pl_metal_swapchain_params(
-        .layer = (__bridge void *) p->vo_mac.layer,
-        .swapchain_depth = ctx->vo->opts->swapchain_depth,
-        .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
-    );
-    if (display_info_complete(&mctx->display_info))
-        params.display_info = &mctx->display_info;
-    return pl_metal_create_swapchain(mctx->metal, &params);
+    return pl_metal_create_swapchain(mctx->metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) p->vo_mac.layer,
+            .swapchain_depth = ctx->vo->opts->swapchain_depth,
+            .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
+            .color_bits = p->opts->color_bits,
+            .disable_10bit_sdr = p->opts->disable_10bit_sdr,
+            .display_info = metal_swapchain_display_info(p),
+        ));
 }
 
 static void metal_apply_colorspace_hint(struct mpmetal_ctx *mctx)
@@ -150,22 +221,30 @@ static void mac_metal_update_display(struct ra_ctx *ctx)
         return;
     }
 
-    bool changed = display_info.wide_color != mctx->display_info.wide_color ||
-                   display_info.hdr != mctx->display_info.hdr;
+    struct pl_metal_display_info new_info =
+        metal_effective_display_info(p, &display_info);
+    bool changed =
+        new_info.wide_color != mctx->swapchain_display_info.wide_color ||
+        new_info.hdr != mctx->swapchain_display_info.hdr;
     if (mctx->display_id == display_id && !changed)
         return;
 
     uint32_t old_id = mctx->display_id;
     struct pl_metal_display_info old_info = mctx->display_info;
+    struct pl_metal_display_info old_swapchain_info =
+        mctx->swapchain_display_info;
     mctx->display_id = display_id;
     mctx->display_info = display_info;
-    if (!changed)
+    if (!changed) {
+        mctx->swapchain_display_info = new_info;
         return;
+    }
 
     pl_swapchain swapchain = metal_create_swapchain(ctx);
     if (!swapchain) {
         mctx->display_id = old_id;
         mctx->display_info = old_info;
+        mctx->swapchain_display_info = old_swapchain_info;
         MP_ERR(ctx, "Failed recreating Metal swapchain after display change\n");
         return;
     }
@@ -208,6 +287,9 @@ static bool mac_metal_init(struct ra_ctx *ctx)
     struct metal_priv *p = ctx->priv = talloc_zero(ctx, struct metal_priv);
     struct mpmetal_ctx *mctx = &p->mctx;
     int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
+
+    p->opts_cache = m_config_cache_alloc(ctx, ctx->global, &metal_conf);
+    p->opts = p->opts_cache->opts;
 
     if (!NSApp) {
         MP_ERR(ctx, "Failed to initialize Metal context, no NSApplication initialized.\n");

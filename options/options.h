@@ -427,6 +427,7 @@ typedef struct MPOpts {
     struct spirv_opts *spirv_opts;
     struct d3d11_opts *d3d11_opts;
     struct d3d11va_opts *d3d11va_opts;
+    struct metal_opts *metal_opts;
     struct macos_opts *macos_opts;
     struct drm_opts *drm_opts;
     struct wingl_opts *wingl_opts;

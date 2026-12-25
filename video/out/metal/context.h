@@ -33,6 +33,7 @@ struct mpmetal_ctx {
     uint32_t display_id;
     // Owned here so they stay valid for pl_metal_swapchain_params.display_info.
     struct pl_metal_display_info display_info;
+    struct pl_metal_display_info swapchain_display_info;
     // Last colorspace hint applied to the swapchain, replayed on recreation.
     struct pl_color_space last_hint;
     bool have_last_hint;

@@ -6406,9 +6406,9 @@ them.
         Dither to 8 bit output.
 
     Note that the on-the-wire bit depth cannot be detected except when using
-    ``gpu-api=d3d11``. Explicitly setting the value to your display's bit depth
-    is recommended, as dithering performed by some LCD panels can be of low
-    quality.
+    ``gpu-api=d3d11`` or ``gpu-api=metal``. Explicitly setting the value to
+    your display's bit depth is recommended, as dithering performed by some
+    LCD panels can be of low quality.
 
 ``--dither-size-fruit=<2-8>``
     Set the size of the dither matrix (default: 6). The actual size of the
@@ -6654,6 +6654,38 @@ them.
 
         Swap chain color space configuration is only available from an API
         available from Windows 10. Thus on older systems it will not work.
+
+``--metal-color-bits=<auto|8|10|16>``
+    Request an output color depth for the Metal swapchain (default: ``auto``).
+    ``auto`` lets libplacebo choose, preferring 10-bit output for opaque SDR
+    content when available. ``16`` requests a 16-bit float output format.
+
+    When no explicit colorspace hint is active, the Metal swapchain uses the
+    current display's probed capabilities automatically: EDR/HDR-capable
+    displays default to HDR10 PQ output (10-bit BGR10A2, or RGBA16Float when
+    alpha or 16-bit color is requested, also for SDR content), while
+    wide-color displays default to Display P3 SDR output. Explicit colorspace
+    hints, for example from ``--target-colorspace-hint``, take precedence.
+
+    Requesting ``8`` disables automatic HDR/EDR selection for implicit
+    colorspace hints, since HDR output requires a 10-bit or float format.
+    Automatic wide-color (Display P3) SDR selection still applies if
+    supported. Explicit HDR, linear, or scRGB colorspace hints can still
+    select a 10-bit or float format as applicable, even under the 8-bit
+    policy.
+
+    Only for the Metal backend (``--gpu-api=metal``).
+
+``--metal-disable-10bit-sdr=<yes|no>``
+    Avoid 10-bit SDR output formats when possible (default: ``no``). This
+    also disables automatic HDR/EDR selection for implicit colorspace hints,
+    so an EDR/HDR display does not implicitly switch to 10-bit HDR output
+    when SDR output is preferred. Automatic wide-color Display P3 SDR
+    selection is unaffected. Explicit colorspace hints are not affected;
+    explicit HDR, linear, or scRGB hints can still select a 10-bit or float
+    format.
+
+    Only for the Metal backend (``--gpu-api=metal``).
 
 ``--d3d11va-zero-copy=<yes|no>``
     By default, when using hardware decoding with ``--gpu-api=d3d11``, the
