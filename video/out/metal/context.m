@@ -398,9 +398,11 @@ static bool mac_metal_swapchain_needs_update(struct metal_priv *p, bool alpha,
            display_info.hdr != mctx->swapchain_display_info.hdr;
 }
 
-static bool mac_metal_apply_config(struct ra_ctx *ctx)
+static bool mac_metal_apply_config(struct ra_ctx *ctx, bool *recreated)
 {
     struct metal_priv *p = ctx->priv;
+    if (recreated)
+        *recreated = false;
     if (p->mctx.failed)
         return false;
     m_config_cache_update(p->opts_cache);
@@ -410,6 +412,8 @@ static bool mac_metal_apply_config(struct ra_ctx *ctx)
     if (mac_metal_swapchain_needs_update(p, alpha, present_feedback)) {
         if (!mac_metal_recreate_swapchain(ctx, alpha, present_feedback))
             return false;
+        if (recreated)
+            *recreated = true;
     }
     if (!p->vo_mac.window) {
         p->window_alpha_valid = false;
@@ -423,10 +427,12 @@ static bool mac_metal_apply_config(struct ra_ctx *ctx)
     return true;
 }
 
-static bool mac_metal_update_display(struct ra_ctx *ctx)
+static bool mac_metal_update_display(struct ra_ctx *ctx, bool *recreated)
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
+    if (recreated)
+        *recreated = false;
     if (mctx->failed)
         return false;
 
@@ -455,6 +461,8 @@ static bool mac_metal_update_display(struct ra_ctx *ctx)
 
     if (!mac_metal_recreate_swapchain(ctx, alpha, present_feedback))
         return false;
+    if (recreated)
+        *recreated = true;
     MP_VERBOSE(ctx, "Metal display capabilities changed, recreated swapchain\n");
     return true;
 }
@@ -800,7 +808,7 @@ static bool mac_metal_reconfig(struct ra_ctx *ctx)
     if (![p->vo_mac config:ctx->vo])
         return false;
 
-    return mac_metal_apply_config(ctx);
+    return mac_metal_apply_config(ctx, NULL);
 }
 
 static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
@@ -813,12 +821,15 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
     bool ok = !mpmetal_ctx_check_failed(mctx, "handling a control request",
                                          false);
+    bool config_recreated = false;
+    bool display_recreated = false;
 
-    if (request == VOCTRL_CHECK_EVENTS && !mac_metal_apply_config(ctx))
+    if (request == VOCTRL_CHECK_EVENTS &&
+        !mac_metal_apply_config(ctx, &config_recreated))
         ok = false;
 
     if (*events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED)) {
-        if (!mac_metal_update_display(ctx))
+        if (!mac_metal_update_display(ctx, &display_recreated))
             ok = false;
     }
 
@@ -827,12 +838,18 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
             ok = false;
     }
 
+    if (config_recreated || display_recreated) {
+        // A retry recreated the swapchain; notify the VO so it refreshes its
+        // target state and redraws even when paused.
+        *events |= VO_EVENT_WIN_STATE | VO_EVENT_EXPOSE;
+    }
+
     return ok ? ret : VO_ERROR;
 }
 
 static void mac_metal_update_render_opts(struct ra_ctx *ctx)
 {
-    mac_metal_apply_config(ctx);
+    mac_metal_apply_config(ctx, NULL);
 }
 
 const struct ra_ctx_fns ra_ctx_metal = {
