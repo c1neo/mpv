@@ -15,6 +15,8 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+import Foundation
+
 extension Presentation {
     struct Time {
         let cvTime: CVTimeStamp
@@ -33,6 +35,9 @@ extension Presentation {
 
 class Presentation {
     unowned var common: Common
+    // add() runs on the CVDisplayLink thread and next() on the VO thread.
+    // The lock only guards `times`; no callbacks or backend locks are taken.
+    let lock = NSLock()
     var times: [Time] = []
     static let nanoPerSecond: Double = 1e+9
 
@@ -41,11 +46,15 @@ class Presentation {
     }
 
     func add(time: CVTimeStamp) {
+        lock.lock()
+        defer { lock.unlock() }
         times.append(Time(time))
     }
 
     func next() -> Time? {
         let now = mp_time_ns()
+        lock.lock()
+        defer { lock.unlock() }
         let count = times.count
         times.removeAll(where: { $0.time <= now })
         var time = times.first
