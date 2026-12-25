@@ -61,6 +61,13 @@ struct metal_priv {
     MacCommon *vo_mac;
     struct m_config_cache *opts_cache;
     struct metal_opts *opts;
+
+    bool swapchain_alpha;
+    int swapchain_color_bits;
+    bool swapchain_disable_10bit_sdr;
+    bool window_alpha;
+    bool window_alpha_valid;
+    bool recreate_failed;
 };
 
 struct priv {
@@ -107,6 +114,7 @@ static bool mac_metal_probe_display(struct metal_priv *p, uint32_t *display_id,
     *info = ctx.info;
     return true;
 }
+
 static void mac_metal_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
 {
     struct metal_priv *p = ctx->priv;
@@ -161,36 +169,19 @@ metal_effective_display_info(struct metal_priv *p,
     return info;
 }
 
-static const struct pl_metal_display_info *
-metal_swapchain_display_info(struct metal_priv *p)
+static bool metal_swapchain_display_info(struct metal_priv *p,
+                                         struct pl_metal_display_info *out)
 {
-    struct mpmetal_ctx *mctx = &p->mctx;
-    if (!display_info_complete(&mctx->display_info))
-        return NULL;
-
-    mctx->swapchain_display_info =
-        metal_effective_display_info(p, &mctx->display_info);
-    return &mctx->swapchain_display_info;
-}
-
-static pl_swapchain metal_create_swapchain(struct ra_ctx *ctx)
-{
-    struct metal_priv *p = ctx->priv;
-    struct mpmetal_ctx *mctx = &p->mctx;
-
-    return pl_metal_create_swapchain(mctx->metal,
-        pl_metal_swapchain_params(
-            .layer = (__bridge void *) p->vo_mac.layer,
-            .swapchain_depth = ctx->vo->opts->swapchain_depth,
-            .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
-            .color_bits = p->opts->color_bits,
-            .disable_10bit_sdr = p->opts->disable_10bit_sdr,
-            .display_info = metal_swapchain_display_info(p),
-        ));
+    if (!display_info_complete(&p->mctx.display_info))
+        return false;
+    *out = metal_effective_display_info(p, &p->mctx.display_info);
+    return true;
 }
 
 static void metal_apply_colorspace_hint(struct mpmetal_ctx *mctx)
 {
+    if (!mctx->swapchain)
+        return;
     pl_swapchain_colorspace_hint(mctx->swapchain,
         mctx->hint_reset ? NULL : &mctx->last_hint);
 }
@@ -208,7 +199,101 @@ void ra_metal_ctx_set_colorspace_hint(struct mpmetal_ctx *mctx,
     metal_apply_colorspace_hint(mctx);
 }
 
-static void mac_metal_update_display(struct ra_ctx *ctx)
+static bool mac_metal_create_swapchain(struct ra_ctx *ctx, bool alpha)
+{
+    struct metal_priv *p = ctx->priv;
+    struct mpmetal_ctx *mctx = &p->mctx;
+    if (mctx->swapchain)
+        return false;
+
+    struct pl_metal_display_info display_info;
+    bool have_display_info =
+        metal_swapchain_display_info(p, &display_info);
+
+    pl_swapchain swapchain = pl_metal_create_swapchain(mctx->metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) p->vo_mac.layer,
+            .swapchain_depth = ctx->vo->opts->swapchain_depth,
+            .alpha_bits = alpha ? 8 : 0,
+            .color_bits = p->opts->color_bits,
+            .disable_10bit_sdr = p->opts->disable_10bit_sdr,
+            .display_info = have_display_info ? &display_info : NULL,
+        ));
+    if (!swapchain)
+        return false;
+
+    mctx->swapchain = swapchain;
+    if (have_display_info)
+        mctx->swapchain_display_info = display_info;
+    else
+        mctx->swapchain_display_info = (struct pl_metal_display_info){0};
+    p->swapchain_alpha = alpha;
+    p->swapchain_color_bits = p->opts->color_bits;
+    p->swapchain_disable_10bit_sdr = p->opts->disable_10bit_sdr;
+
+    if (mctx->have_last_hint)
+        metal_apply_colorspace_hint(mctx);
+
+    return true;
+}
+
+static bool mac_metal_recreate_swapchain(struct ra_ctx *ctx, bool alpha)
+{
+    struct metal_priv *p = ctx->priv;
+    struct mpmetal_ctx *mctx = &p->mctx;
+
+    if (mctx->swapchain) {
+        pl_gpu_finish(mctx->gpu);
+        pl_swapchain_destroy(&mctx->swapchain);
+    }
+    if (!mac_metal_create_swapchain(ctx, alpha)) {
+        if (!p->recreate_failed)
+            MP_ERR(ctx, "Failed to recreate Metal swapchain\n");
+        p->recreate_failed = true;
+        return false;
+    }
+    p->recreate_failed = false;
+    return true;
+}
+
+static bool mac_metal_swapchain_needs_update(struct metal_priv *p, bool alpha)
+{
+    struct mpmetal_ctx *mctx = &p->mctx;
+    if (!mctx->swapchain || p->swapchain_alpha != alpha ||
+        p->swapchain_color_bits != p->opts->color_bits ||
+        p->swapchain_disable_10bit_sdr != p->opts->disable_10bit_sdr)
+        return true;
+
+    struct pl_metal_display_info display_info;
+    if (!metal_swapchain_display_info(p, &display_info))
+        return false;
+    return display_info.wide_color != mctx->swapchain_display_info.wide_color ||
+           display_info.hdr != mctx->swapchain_display_info.hdr;
+}
+
+static bool mac_metal_apply_config(struct ra_ctx *ctx)
+{
+    struct metal_priv *p = ctx->priv;
+    m_config_cache_update(p->opts_cache);
+    bool alpha = ctx->opts.want_alpha;
+
+    if (mac_metal_swapchain_needs_update(p, alpha)) {
+        if (!mac_metal_recreate_swapchain(ctx, alpha))
+            return false;
+    }
+    if (!p->vo_mac.window) {
+        p->window_alpha_valid = false;
+        return true;
+    }
+    if (!p->window_alpha_valid || p->window_alpha != alpha) {
+        [p->vo_mac updateWithAlpha:alpha];
+        p->window_alpha = alpha;
+        p->window_alpha_valid = true;
+    }
+    return true;
+}
+
+static bool mac_metal_update_display(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
@@ -218,43 +303,27 @@ static void mac_metal_update_display(struct ra_ctx *ctx)
     if (!mac_metal_probe_display(p, &display_id, &display_info)) {
         MP_VERBOSE(ctx, "Metal display probe incomplete, keeping previous "
                    "capabilities\n");
-        return;
+        return true;
     }
 
-    struct pl_metal_display_info new_info =
-        metal_effective_display_info(p, &display_info);
-    bool changed =
-        new_info.wide_color != mctx->swapchain_display_info.wide_color ||
-        new_info.hdr != mctx->swapchain_display_info.hdr;
-    if (mctx->display_id == display_id && !changed)
-        return;
-
-    uint32_t old_id = mctx->display_id;
-    struct pl_metal_display_info old_info = mctx->display_info;
-    struct pl_metal_display_info old_swapchain_info =
-        mctx->swapchain_display_info;
+    m_config_cache_update(p->opts_cache);
+    bool display_changed = mctx->display_id != display_id;
     mctx->display_id = display_id;
     mctx->display_info = display_info;
-    if (!changed) {
-        mctx->swapchain_display_info = new_info;
-        return;
+
+    bool alpha = ctx->opts.want_alpha;
+    if (!mac_metal_swapchain_needs_update(p, alpha)) {
+        mctx->swapchain_display_info =
+            metal_effective_display_info(p, &display_info);
+        if (display_changed)
+            MP_VERBOSE(ctx, "Metal display changed\n");
+        return true;
     }
 
-    pl_swapchain swapchain = metal_create_swapchain(ctx);
-    if (!swapchain) {
-        mctx->display_id = old_id;
-        mctx->display_info = old_info;
-        mctx->swapchain_display_info = old_swapchain_info;
-        MP_ERR(ctx, "Failed recreating Metal swapchain after display change\n");
-        return;
-    }
-
-    pl_swapchain old = mctx->swapchain;
-    mctx->swapchain = swapchain;
-    pl_swapchain_destroy(&old);
-    if (mctx->have_last_hint)
-        metal_apply_colorspace_hint(mctx);
+    if (!mac_metal_recreate_swapchain(ctx, alpha))
+        return false;
     MP_VERBOSE(ctx, "Metal display capabilities changed, recreated swapchain\n");
+    return true;
 }
 
 static void mac_metal_cleanup(struct ra_ctx *ctx)
@@ -335,8 +404,7 @@ static bool mac_metal_init(struct ra_ctx *ctx)
 
     mac_metal_probe_display(p, &mctx->display_id, &mctx->display_info);
 
-    mctx->swapchain = metal_create_swapchain(ctx);
-    if (!mctx->swapchain)
+    if (!mac_metal_create_swapchain(ctx, ctx->opts.want_alpha))
         goto error;
 
     return true;
@@ -401,7 +469,8 @@ static bool sw_start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
     if (out_fbo == NULL || !visible)
         return visible;
 
-    if (!pl_swapchain_start_frame(p->mctx->swapchain, &frame))
+    if (!p->mctx->swapchain ||
+        !pl_swapchain_start_frame(p->mctx->swapchain, &frame))
         return false;
     if (!mppl_wrap_tex(sw->ctx->ra, frame.fbo, &p->proxy_tex))
         return false;
@@ -418,7 +487,8 @@ static bool sw_submit_frame(struct ra_swapchain *sw,
                             const struct vo_frame *frame)
 {
     struct priv *p = sw->priv;
-    return pl_swapchain_submit_frame(p->mctx->swapchain);
+    return p->mctx->swapchain &&
+           pl_swapchain_submit_frame(p->mctx->swapchain);
 }
 
 static void sw_swap_buffers(struct ra_swapchain *sw)
@@ -429,7 +499,8 @@ static void sw_swap_buffers(struct ra_swapchain *sw)
     // pool, and swap_buffers() applies swapchain_depth backpressure. Do not
     // call MacCommon.swapBuffer() here, or its display-link/timer wait would
     // throttle the same swap a second time in callback/precise modes.
-    pl_swapchain_swap_buffers(p->mctx->swapchain);
+    if (p->mctx->swapchain)
+        pl_swapchain_swap_buffers(p->mctx->swapchain);
 }
 
 static void sw_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
@@ -462,7 +533,8 @@ static bool resize(struct ra_ctx *ctx)
     int width = (int)size.width;
     int height = (int)size.height;
 
-    if (!pl_swapchain_resize(mctx->swapchain, &width, &height))
+    if (!mctx->swapchain ||
+        !pl_swapchain_resize(mctx->swapchain, &width, &height))
         return false;
 
     ctx->vo->dwidth = width;
@@ -476,9 +548,7 @@ static bool mac_metal_reconfig(struct ra_ctx *ctx)
     if (![p->vo_mac config:ctx->vo])
         return false;
 
-    [p->vo_mac updateWithAlpha:ctx->opts.want_alpha];
-
-    return true;
+    return mac_metal_apply_config(ctx);
 }
 
 static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
@@ -487,8 +557,13 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
     struct metal_priv *p = ctx->priv;
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
 
-    if (*events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED))
-        mac_metal_update_display(ctx);
+    if (request == VOCTRL_CHECK_EVENTS && !mac_metal_apply_config(ctx))
+        return VO_ERROR;
+
+    if (*events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED)) {
+        if (!mac_metal_update_display(ctx))
+            return VO_ERROR;
+    }
 
     if (*events & VO_EVENT_RESIZE) {
         if (!resize(ctx))
@@ -500,8 +575,7 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
 
 static void mac_metal_update_render_opts(struct ra_ctx *ctx)
 {
-    struct metal_priv *p = ctx->priv;
-    [p->vo_mac updateWithAlpha:ctx->opts.want_alpha];
+    mac_metal_apply_config(ctx);
 }
 
 const struct ra_ctx_fns ra_ctx_metal = {

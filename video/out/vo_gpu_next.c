@@ -88,7 +88,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct pl_swapchain_frame swframe;
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
     pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
-    if (!should_draw || !pl_swapchain_start_frame(plsw, &swframe)) {
+    if (!should_draw || !plsw || !pl_swapchain_start_frame(plsw, &swframe)) {
         mppl_video_skip_frame(p->renderer, frame);
         return VO_FALSE;
     }
@@ -124,7 +124,8 @@ static void flip_page(struct vo *vo)
     struct priv *p = vo->priv;
 
     if (p->frame_pending) {
-        if (!pl_swapchain_submit_frame(gpu_ctx_get_swapchain(p->context)))
+        pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
+        if (!plsw || !pl_swapchain_submit_frame(plsw))
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
     }
@@ -179,9 +180,12 @@ static void resize(struct vo *vo)
 static int reconfig(struct vo *vo, struct mp_image_params *params)
 {
     struct priv *p = vo->priv;
-    if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
+    if (!p->ra_ctx->fns->reconfig(p->ra_ctx)) {
+        gpu_ctx_get_swapchain(p->context);
         return -1;
+    }
 
+    gpu_ctx_get_swapchain(p->context);
     if (params)
         mppl_video_config(p->renderer, params);
     resize(vo);
@@ -239,6 +243,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
         p->ra_ctx->opts.want_alpha = mppl_video_want_alpha(p->renderer);
         if (p->ra_ctx->fns->update_render_opts)
             p->ra_ctx->fns->update_render_opts(p->ra_ctx);
+        if (!gpu_ctx_get_swapchain(p->context))
+            return VO_ERROR;
         vo->want_redraw = true;
 
         // Also re-query the auto profile, in case `update_render_options`
@@ -263,8 +269,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         return true;
 
     case VOCTRL_EXTERNAL_RESIZE:
-        reconfig(vo, NULL);
-        return true;
+        return reconfig(vo, NULL) < 0 ? VO_ERROR : VO_TRUE;
 
     case VOCTRL_LOAD_HWDEC_API:
         mppl_video_load_hwdecs(p->renderer, vo->hwdec_devs, data);
@@ -273,6 +278,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
 
     int events = 0;
     int r = p->ra_ctx->fns->control(p->ra_ctx, &events, request, data);
+    gpu_ctx_get_swapchain(p->context);
     if (events & VO_EVENT_ICC_PROFILE_CHANGED) {
         if (update_auto_profile(p, &events))
             vo->want_redraw = true;
