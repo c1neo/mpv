@@ -210,6 +210,11 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
             p->mtl_planes[i] = NULL;
         }
     }
+
+    // CoreVideo requires periodic cache housekeeping to release unused
+    // MTLTexture wrappers; do it after all plane references are gone.
+    if (p->mtl_texture_cache)
+        CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
 }
 
 static const struct {
