@@ -44,6 +44,14 @@
 
 #include "hwdec_vt.h"
 
+#if HAVE_METAL
+struct vt_pl_metal_cache {
+    pl_metal_tex_cache cache;
+    pl_tex tex[MP_MAX_PLANES];
+    struct ra_tex ratex[MP_MAX_PLANES];
+};
+#endif
+
 static bool check_hwdec(const struct ra_hwdec *hw)
 {
     pl_gpu gpu = ra_pl_get(hw->ra_ctx->ra);
@@ -151,7 +159,34 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
         return -1;
     }
 
+#if HAVE_METAL
+    pl_gpu metal_gpu = ra_pl_get(mapper->ra);
+    pl_metal metal = metal_gpu ? pl_metal_get(metal_gpu) : NULL;
+    if (metal) {
+        struct vt_pl_metal_cache *mcache =
+            talloc_zero(NULL, struct vt_pl_metal_cache);
+        if (!mcache)
+            goto error;
+        mcache->cache = pl_metal_tex_cache_create(metal,
+            pl_metal_tex_cache_params(.max_entries = 64));
+        if (!mcache->cache) {
+            talloc_free(mcache);
+            goto error;
+        }
+        p->interop_mapper_priv = mcache;
+    }
+#endif
+
     return 0;
+
+#if HAVE_METAL
+error:
+    if (p->mtl_texture_cache) {
+        CFRelease(p->mtl_texture_cache);
+        p->mtl_texture_cache = NULL;
+    }
+    return -1;
+#endif
 }
 
 static void mapper_unmap(struct ra_hwdec_mapper *mapper)
@@ -159,15 +194,22 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
     struct priv *p = mapper->priv;
 
     for (int i = 0; i < p->desc.num_planes; i++) {
-        ra_tex_free(mapper->ra, &mapper->tex[i]);
+#if HAVE_METAL
+        struct vt_pl_metal_cache *mcache = p->interop_mapper_priv;
+        if (mcache) {
+            pl_metal_tex_cache_release(mcache->cache, mcache->tex[i]);
+            mcache->tex[i] = NULL;
+            mapper->tex[i] = NULL;
+        } else
+#endif
+        {
+            ra_tex_free(mapper->ra, &mapper->tex[i]);
+        }
         if (p->mtl_planes[i]) {
             CFRelease(p->mtl_planes[i]);
             p->mtl_planes[i] = NULL;
         }
     }
-
-    if (p->mtl_texture_cache)
-        CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
 }
 
 static const struct {
@@ -298,6 +340,9 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
 {
     struct priv *p = mapper->priv;
     pl_gpu gpu = ra_pl_get(mapper->owner->ra_ctx->ra);
+#if HAVE_METAL
+    struct vt_pl_metal_cache *mcache = p->interop_mapper_priv;
+#endif
 
     CVPixelBufferRelease(p->pbuf);
     p->pbuf = (CVPixelBufferRef)mapper->src->planes[3];
@@ -318,7 +363,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
 
         MTLPixelFormat format = get_mtl_fmt(plfmt->glsl_format);
 #if HAVE_METAL
-        if (gpu && pl_metal_get(gpu)) {
+        if (mcache) {
             MTLPixelFormat name_fmt = get_mtl_fmt_name(plfmt->name);
             if (name_fmt != MTLPixelFormatInvalid)
                 format = name_fmt;
@@ -350,6 +395,30 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
             return -1;
         }
 
+#if HAVE_METAL
+        if (mcache) {
+            pl_tex pltex = pl_metal_tex_cache_get_corevideo(mcache->cache,
+                p->mtl_planes[i], plfmt, width, height);
+            if (!pltex) {
+                MP_ERR(mapper, "Failed importing texture for plane %d.\n", i);
+                return -1;
+            }
+            if (!mppl_wrap_tex(mapper->ra, pltex, &mcache->ratex[i])) {
+                pl_metal_tex_cache_release(mcache->cache, pltex);
+                return -1;
+            }
+            mcache->tex[i] = pltex;
+            mapper->tex[i] = &mcache->ratex[i];
+            continue;
+        }
+#endif
+
+        id<MTLTexture> mtex = CVMetalTextureGetTexture(p->mtl_planes[i]);
+        if (!mtex) {
+            MP_ERR(mapper, "Missing Metal texture for plane %d.\n", i);
+            return -1;
+        }
+
         struct pl_tex_params tex_params = {
             .w = width,
             .h = height,
@@ -359,7 +428,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
             .import_handle = PL_HANDLE_MTL_TEX,
             .shared_mem = (struct pl_shared_mem) {
                 .handle = {
-                    .handle = CVMetalTextureGetTexture(p->mtl_planes[i]),
+                    .handle = mtex,
                 },
             },
         };
@@ -386,7 +455,17 @@ static void mapper_uninit(struct ra_hwdec_mapper *mapper)
     struct priv *p = mapper->priv;
 
     CVPixelBufferRelease(p->pbuf);
+    p->pbuf = NULL;
+#if HAVE_METAL
+    struct vt_pl_metal_cache *mcache = p->interop_mapper_priv;
+    if (mcache) {
+        pl_metal_tex_cache_destroy(&mcache->cache);
+        talloc_free(mcache);
+    }
+#endif
+    p->interop_mapper_priv = NULL;
     if (p->mtl_texture_cache) {
+        CVMetalTextureCacheFlush(p->mtl_texture_cache, 0);
         CFRelease(p->mtl_texture_cache);
         p->mtl_texture_cache = NULL;
     }
