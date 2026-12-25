@@ -37,7 +37,11 @@ static void mac_vk_uninit(struct ra_ctx *ctx)
 
     ra_vk_ctx_uninit(ctx);
     mpvk_uninit(&p->vk);
-    [p->vo_mac uninit:ctx->vo];
+    if (p->vo_mac) {
+        [p->vo_mac uninit:ctx->vo];
+        [p->vo_mac release];
+        p->vo_mac = nil;
+    }
 }
 
 static void mac_vk_swap_buffers(struct ra_ctx *ctx)
@@ -107,8 +111,11 @@ static bool mac_vk_init(struct ra_ctx *ctx)
 
     return true;
 error:
-    if (p->vo_mac)
+    if (p->vo_mac) {
         [p->vo_mac uninit:ctx->vo];
+        [p->vo_mac release];
+        p->vo_mac = nil;
+    }
     return false;
 }
 
