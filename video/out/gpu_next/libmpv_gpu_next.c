@@ -229,10 +229,31 @@ static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
 {
     struct priv *p = ctx->priv;
 
-    mppl_video_screenshot(p->renderer, args);
-    if (gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot") ==
-        GPU_RECOVER_RECOVERED)
+    args->res = NULL;
+
+    enum gpu_recover_result res =
+        gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot");
+    if (res == GPU_RECOVER_FAILED)
+        return;
+    if (res == GPU_RECOVER_RECOVERED) {
         mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        return;
+    }
+
+    mppl_video_screenshot(p->renderer, args);
+    res = gpu_ctx_take_recovery(p->gpu_ctx, "taking a screenshot");
+    if (res == GPU_RECOVER_FAILED) {
+        TA_FREEP(&args->res);
+        p->gpu_reset_done = false;
+        return;
+    }
+    if (res == GPU_RECOVER_RECOVERED) {
+        mppl_video_recover(p->renderer);
+        p->gpu_reset_done = true;
+        // Discard a screenshot affected by the failed generation.
+        TA_FREEP(&args->res);
+    }
 }
 
 static void perfdata(struct render_backend *ctx,

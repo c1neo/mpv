@@ -261,7 +261,7 @@ bool gpu_ctx_is_failed(struct gpu_ctx *ctx)
         return true;
     if (ctx->gpu_failed)
         return ctx->gpu_failed(ctx);
-    return false;
+    return ctx->gpu ? pl_gpu_is_failed(ctx->gpu) : true;
 }
 
 enum gpu_recover_result gpu_ctx_recover(struct gpu_ctx *ctx,

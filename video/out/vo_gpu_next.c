@@ -108,6 +108,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             mppl_video_recover(p->renderer);
             p->gpu_reset_done = true;
             vo->want_redraw = true;
+        } else if (res == GPU_RECOVER_FAILED) {
+            p->gpu_reset_done = false;
         }
         return VO_FALSE;
     }

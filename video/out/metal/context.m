@@ -788,6 +788,8 @@ static bool resize(struct ra_ctx *ctx)
 static bool mac_metal_reconfig(struct ra_ctx *ctx)
 {
     struct metal_priv *p = ctx->priv;
+    if (p->mctx.failed)
+        return false;
     if (![p->vo_mac config:ctx->vo])
         return false;
 
@@ -799,12 +801,11 @@ static int mac_metal_control(struct ra_ctx *ctx, int *events, int request,
 {
     struct metal_priv *p = ctx->priv;
     struct mpmetal_ctx *mctx = &p->mctx;
+    // Always let vo_mac drain AppKit events and handle non-GPU controls,
+    // even after an unrecoverable GPU failure.
     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
-
-    if (mpmetal_ctx_check_failed(mctx, "handling a control request", false))
-        return VO_ERROR;
-
-    bool ok = true;
+    bool ok = !mpmetal_ctx_check_failed(mctx, "handling a control request",
+                                         false);
 
     if (request == VOCTRL_CHECK_EVENTS && !mac_metal_apply_config(ctx))
         ok = false;
