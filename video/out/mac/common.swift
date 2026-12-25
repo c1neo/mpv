@@ -145,9 +145,9 @@ class Common: NSObject {
     }
 
     func uninitCommon() {
+        stopDisplaylink()
         eventsLock.withLock { self.vo = nil }
         setCursorVisibility(true)
-        stopDisplaylink()
         uninitLightSensor()
         removeDisplayReconfigureObserver()
         removeAppNotifications()
@@ -176,16 +176,24 @@ class Common: NSObject {
         }
 
         CVDisplayLinkSetCurrentCGDisplay(link, screen.displayID)
-        CVDisplayLinkSetOutputHandler(link) { link, now, out, inFlags, outFlags -> CVReturn in
+        CVDisplayLinkSetOutputHandler(link) { [weak self] link, now, out, inFlags, outFlags -> CVReturn in
+            guard let self = self else { return kCVReturnSuccess }
             return self.displayLinkCallback(link, now, out, inFlags, outFlags)
         }
         CVDisplayLinkStart(link)
     }
 
     func stopDisplaylink() {
-        if let link = self.link, CVDisplayLinkIsRunning(link) {
+        guard let link = self.link else { return }
+        if CVDisplayLinkIsRunning(link) {
             CVDisplayLinkStop(link)
         }
+        // Break CVDisplayLink -> handler -> Common ownership before releasing
+        // the link; the weak capture above also protects callbacks racing stop.
+        CVDisplayLinkSetOutputHandler(link) { _, _, _, _, _ in
+            return kCVReturnSuccess
+        }
+        self.link = nil
     }
 
     func updateDisplaylink() {
