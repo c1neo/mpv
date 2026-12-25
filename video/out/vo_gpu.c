@@ -49,10 +49,29 @@ struct gpu_priv {
 
     int events;
 };
+
+static void update_fb_depth(struct gpu_priv *p)
+{
+    struct ra_swapchain *sw = p->ctx->swapchain;
+
+    int fb_depth = sw->fns->color_depth ? sw->fns->color_depth(sw) : 0;
+    if (fb_depth)
+        MP_VERBOSE(p, "Reported display depth: %d\n", fb_depth);
+    gl_video_set_fb_depth(p->renderer, fb_depth);
+}
+
+static void swapchain_target_changed(struct vo *vo)
+{
+    struct gpu_priv *p = vo->priv;
+
+    update_fb_depth(p);
+    gl_video_reset(p->renderer);
+    vo->want_redraw = true;
+}
+
 static void resize(struct vo *vo)
 {
     struct gpu_priv *p = vo->priv;
-    struct ra_swapchain *sw = p->ctx->swapchain;
 
     MP_VERBOSE(vo, "Resize: %dx%d\n", vo->dwidth, vo->dheight);
 
@@ -61,12 +80,7 @@ static void resize(struct vo *vo)
     vo_get_src_dst_rects(vo, &src, &dst, &osd);
 
     gl_video_resize(p->renderer, &src, &dst, &osd);
-
-    int fb_depth = sw->fns->color_depth ? sw->fns->color_depth(sw) : 0;
-    if (fb_depth)
-        MP_VERBOSE(p, "Reported display depth: %d\n", fb_depth);
-    gl_video_set_fb_depth(p->renderer, fb_depth);
-
+    update_fb_depth(p);
     vo->want_redraw = true;
 }
 
@@ -209,7 +223,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         get_and_update_icc_profile(p);
         if (p->ctx->fns->update_render_opts)
             p->ctx->fns->update_render_opts(p->ctx);
-        vo->want_redraw = true;
+        swapchain_target_changed(vo);
         return true;
     }
     case VOCTRL_RESET:
@@ -245,6 +259,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
         resize(vo);
     if (events & VO_EVENT_EXPOSE)
         vo->want_redraw = true;
+    if (events & (VO_EVENT_WIN_STATE | VO_EVENT_ICC_PROFILE_CHANGED))
+        swapchain_target_changed(vo);
     vo_event(vo, events);
 
     return r;

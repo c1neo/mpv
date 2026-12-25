@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <math.h>
 #include <string.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -112,7 +113,12 @@ struct probe_ctx {
 static void probe_display_main(void *arg)
 {
     struct probe_ctx *ctx = arg;
-    ctx->display_id = [ctx->vo_mac displayID];
+    uint32_t display_id = [ctx->vo_mac displayID];
+    // pl_metal_probe_display(0) probes CGMainDisplayID(); normalize the id so
+    // later display-change checks compare against the same id.
+    if (!display_id)
+        display_id = CGMainDisplayID();
+    ctx->display_id = display_id;
     ctx->ok = pl_metal_probe_display(ctx->display_id, &ctx->info);
 }
 
@@ -701,6 +707,7 @@ static bool sw_start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
     *out_fbo = (struct ra_fbo) {
         .tex = &p->proxy_tex,
         .flip = frame.flipped,
+        .color_space = frame.color_space,
     };
 
     return true;
