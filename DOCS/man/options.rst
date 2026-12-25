@@ -6043,7 +6043,9 @@ them.
         geometry and being composited from the nearest frame after video
         mixing. Subtitles with ``--blend-subtitles=video`` are scaled and
         blended with the video per mixed frame instead. Scaled screenshots use
-        the same path.
+        the same path. Transparent output, for example ``--background=none``
+        or a non-opaque background color, disables MetalFX and falls back to
+        normal libplacebo scaling.
 
     ``ewa_lanczos``
         Elliptic weighted average Lanczos scaling. Also known as Jinc.
@@ -6673,6 +6675,10 @@ them.
     supported. Explicit HDR, linear, or scRGB colorspace hints can still
     select a 10-bit or float format as applicable, even under the 8-bit
     policy.
+
+    BGR10A2 output cannot carry alpha, so requesting 10-bit SDR output with
+    alpha (for example a transparent window) falls back to 8-bit BGRA8
+    unless 16 is requested, which selects RGBA16Float when available.
 
     Only for the Metal backend (``--gpu-api=metal``).
 
@@ -7503,6 +7509,13 @@ them.
     d3d11
         Allow only ``--gpu-context=d3d11``
 
+    With the native Metal backend and ``--vo=gpu-next``, recoverable GPU
+    command-buffer errors discard the failed generation, reset renderer state
+    and request a redraw. Unrecoverable GPU failures stop video output.
+    ``--vo=gpu`` does not reset its cached renderer state after recoverable
+    Metal errors and may render incorrectly; unrecoverable errors also stop
+    video output there.
+
     This is an object settings list option. See `List Options`_ for details.
 
 ``--opengl-es=<mode>``
@@ -7568,9 +7581,9 @@ them.
     This can be used for "HDR passthrough" and to set the output colorspace
     for SDR content. In ``auto`` mode, the target colorspace is only set if the
     current display parameters are known. Currently, this is supported on
-    Wayland, D3D11 and winvk contexts. The ``yes`` option will always try to set
-    the colorspace, you may need to adjust the ``--target-*`` options to match
-    your display capabilities.
+    Wayland, D3D11, Metal and winvk contexts. The ``yes`` option will always
+    try to set the colorspace, you may need to adjust the ``--target-*``
+    options to match your display capabilities.
     Requires a supporting driver and ``--vo=gpu-next``. (Default: ``auto``)
 
     .. note::

@@ -4,3 +4,5 @@ add `--metal-color-bits` and `--metal-disable-10bit-sdr` options
 auto-select HDR/EDR or P3 output for implicit Metal hints, also for SDR
 disable automatic HDR fallback for 8-bit and no-10bit-SDR Metal policies
 prefer explicit colorspace hints over Metal display fallback
+recover from Metal command-buffer errors in vo_gpu-next
+stop video output on unrecoverable Metal GPU errors
