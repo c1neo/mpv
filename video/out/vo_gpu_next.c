@@ -122,15 +122,18 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 static void flip_page(struct vo *vo)
 {
     struct priv *p = vo->priv;
+    bool submitted = false;
 
     if (p->frame_pending) {
         pl_swapchain plsw = gpu_ctx_get_swapchain(p->context);
         if (!plsw || !pl_swapchain_submit_frame(plsw))
             MP_ERR(vo, "Failed presenting frame!\n");
+        else
+            submitted = true;
         p->frame_pending = false;
     }
 
-    gpu_ctx_swap_buffers(p->context);
+    gpu_ctx_swap_buffers(p->context, submitted);
 }
 
 static void get_vsync(struct vo *vo, struct vo_vsync_info *info)

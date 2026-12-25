@@ -7376,9 +7376,12 @@ them.
     swapchain (CAMetalLayer display sync and ``--swapchain-depth``). The
     callback, precise and system modes behave the same and add no
     CVDisplayLink or timer wait. Only ``feedback`` fills the VO vsync
-    information, from display-link presentation estimates; using
-    ``--macos-render-timer=feedback`` is recommended for display-derived
-    vsync reporting on Metal.
+    information. It enables libplacebo's Metal presentation feedback, which
+    uses MTLDrawable presentation timestamps when available, and translates
+    them into VO vsync timing. The CVDisplayLink-based display-link timing
+    remains the refresh interval source and fallback, including skipped
+    vsyncs. Using ``--macos-render-timer=feedback`` is recommended for
+    display-derived vsync reporting on Metal.
 
     With the Vulkan macvk backend, the modes select explicit display-link
     pacing or presentation feedback:
@@ -7389,9 +7392,11 @@ them.
     :precise:  Syncs to the time of the next vertical display refresh
                reported by the CVDisplayLink callback (macvk).
     :system:   No manual syncing; relies on the layer and next drawable.
-    :feedback: Reports display-link presentation timing to the VO. On macvk
-               this uses feedback scheduling instead of the callback/precise
-               swap waits; on Metal this is the only mode with vsync timing.
+    :feedback: Reports presentation timing to the VO. On macvk this uses
+               feedback scheduling instead of the callback/precise swap waits;
+               on Metal it uses MTLDrawable presentation feedback with
+               CVDisplayLink timing as a fallback, and is the only mode with
+               vsync timing.
 
 ``--macos-menu-shortcuts=<yes|no>``
     Enables the default menu bar shortcuts (default: yes). The menu bar shortcuts always take

@@ -295,8 +295,13 @@ bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h)
     return pl_swapchain_resize(ctx->swapchain, &w, &h);
 }
 
-void gpu_ctx_swap_buffers(struct gpu_ctx *ctx)
+void gpu_ctx_swap_buffers(struct gpu_ctx *ctx, bool submitted)
 {
+#if HAVE_METAL
+    if (ra_metal_ctx_get(ctx->ra_ctx))
+        ra_metal_ctx_note_submit(ctx->ra_ctx, submitted);
+#endif
+
 #if HAVE_GL && defined(PL_HAVE_OPENGL)
     if (ra_is_gl(ctx->ra_ctx->ra)) {
         pl_swapchain_swap_buffers(ctx->swapchain);

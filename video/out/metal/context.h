@@ -47,4 +47,7 @@ struct mpmetal_ctx *ra_metal_ctx_get(struct ra_ctx *ctx);
 void ra_metal_ctx_set_colorspace_hint(struct mpmetal_ctx *mctx,
                                       const struct pl_color_space *hint);
 
+// Notify the Metal swapchain that the current flip submitted a frame.
+void ra_metal_ctx_note_submit(struct ra_ctx *ctx, bool submitted);
+
 extern const struct ra_ctx_fns ra_ctx_metal;

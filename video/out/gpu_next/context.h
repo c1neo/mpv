@@ -42,7 +42,7 @@ pl_swapchain gpu_ctx_get_swapchain(struct gpu_ctx *ctx);
 void gpu_ctx_colorspace_hint(struct gpu_ctx *ctx,
                              const struct pl_color_space *hint);
 bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h);
-void gpu_ctx_swap_buffers(struct gpu_ctx *ctx);
+void gpu_ctx_swap_buffers(struct gpu_ctx *ctx, bool submitted);
 pl_tex gpu_ctx_wrap_ra_tex(pl_gpu gpu, struct ra *ra, struct ra_tex *ratex);
 void gpu_ctx_unwrap_ra_tex(pl_gpu gpu, struct ra *ra, pl_tex *tex);
 void gpu_ctx_destroy(struct gpu_ctx **ctxp);
