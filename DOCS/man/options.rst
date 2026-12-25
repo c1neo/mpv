@@ -7336,23 +7336,30 @@ them.
     macOS only.
 
 ``--macos-render-timer=<timer>``
-    Sets the mode (default: callback) for syncing the rendering of frames to the display's
-    vertical refresh rate.
-    macOS and Vulkan (macvk) only.
+    Selects how the render loop synchronizes with the display's vertical
+    refresh rate and reports vsync timing (default: callback).
+    macOS only.
 
-    With the native Metal backend, presentation pacing is owned by the swapchain
-    (CAMetalLayer display sync and ``--swapchain-depth``), so callback and precise
-    do not add a second display-link/timer wait. The timer modes still select
-    display-link timing and vsync reporting; explicit callback/precise pacing
-    applies to macvk.
+    With the native Metal backend, presentation pacing is always owned by the
+    swapchain (CAMetalLayer display sync and ``--swapchain-depth``). The
+    callback, precise and system modes behave the same and add no
+    CVDisplayLink or timer wait. Only ``feedback`` fills the VO vsync
+    information, from display-link presentation estimates; using
+    ``--macos-render-timer=feedback`` is recommended for display-derived
+    vsync reporting on Metal.
+
+    With the Vulkan macvk backend, the modes select explicit display-link
+    pacing or presentation feedback:
 
     ``<timer>`` can be one of the following:
 
-    :callback: Syncs to the CVDisplayLink callback
-    :precise:  Syncs to the time of the next vertical display refresh reported by the
-               CVDisplayLink callback provided information
-    :system:   No manual syncing, depend on the layer mechanic and the next drawable
-    :feedback: Same as precise but uses the presentation feedback core mechanism
+    :callback: Syncs to the CVDisplayLink callback (macvk).
+    :precise:  Syncs to the time of the next vertical display refresh
+               reported by the CVDisplayLink callback (macvk).
+    :system:   No manual syncing; relies on the layer and next drawable.
+    :feedback: Reports display-link presentation timing to the VO. On macvk
+               this uses feedback scheduling instead of the callback/precise
+               swap waits; on Metal this is the only mode with vsync timing.
 
 ``--macos-menu-shortcuts=<yes|no>``
     Enables the default menu bar shortcuts (default: yes). The menu bar shortcuts always take
