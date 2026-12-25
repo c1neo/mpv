@@ -111,11 +111,7 @@ static bool mac_vk_init(struct ra_ctx *ctx)
 
     return true;
 error:
-    if (p->vo_mac) {
-        [p->vo_mac uninit:ctx->vo];
-        [p->vo_mac release];
-        p->vo_mac = nil;
-    }
+    mac_vk_uninit(ctx);
     return false;
 }
 
