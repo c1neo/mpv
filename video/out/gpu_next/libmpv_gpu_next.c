@@ -44,8 +44,11 @@ static int init(struct render_backend *ctx, mpv_render_param *params)
 
     bool probing = !get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
     p->gpu_ctx = gpu_ctx_create(ctx->log, p->context->ra_ctx, probing);
-    if (!p->gpu_ctx)
-        return probing ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_UNSUPPORTED;
+    if (!p->gpu_ctx) {
+        int ret = probing ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_UNSUPPORTED;
+        libmpv_gpu_context_destroy(&p->context);
+        return ret;
+    }
 
     p->renderer = mppl_video_init(ctx->log, ctx->global, p->gpu_ctx);
 

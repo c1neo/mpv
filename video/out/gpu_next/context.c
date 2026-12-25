@@ -60,6 +60,7 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
 #if HAVE_METAL
     struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
     if (mctx) {
+        // Borrowed from the Metal ra_ctx, which owns and destroys them.
         ctx->pllog = mctx->pllog;
         ctx->gpu = mctx->gpu;
         return true;
@@ -69,6 +70,7 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
 #if HAVE_VULKAN
     struct mpvk_ctx *vkctx = ra_vk_ctx_get(ctx->ra_ctx);
     if (vkctx) {
+        // Borrowed from the Vulkan ra_ctx, which owns and destroys them.
         ctx->pllog = vkctx->pllog;
         ctx->gpu = vkctx->gpu;
         return true;
@@ -78,6 +80,7 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
     ctx->pllog = mppl_log_create(ctx, ctx->log);
     if (!ctx->pllog)
         return false;
+    ctx->owns_pllog = true;
 
     mppl_log_set_probing(ctx->pllog, probing);
 
@@ -131,6 +134,7 @@ static bool create_gpu(struct gpu_ctx *ctx, bool probing)
     if (!ctx->gpu)
         return false;
 
+    ctx->owns_gpu = true;
     mppl_log_set_probing(ctx->pllog, false);
     return true;
 }
@@ -147,16 +151,18 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
 #if HAVE_METAL
     struct mpmetal_ctx *mctx = ra_metal_ctx_get(ctx->ra_ctx);
     if (mctx) {
+        // Borrowed from the Metal ra_ctx, which owns and destroys it.
         ctx->swapchain = mctx->swapchain;
-        return true;
+        return ctx->swapchain != NULL;
     }
 #endif
 
 #if HAVE_VULKAN
     struct mpvk_ctx *vkctx = ra_vk_ctx_get(ctx->ra_ctx);
     if (vkctx) {
+        // Borrowed from the Vulkan ra_ctx, which owns and destroys it.
         ctx->swapchain = vkctx->swapchain;
-        return true;
+        return ctx->swapchain != NULL;
     }
 #endif
 
@@ -176,6 +182,7 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
         SAFE_RELEASE(swapchain);
         if (!ctx->swapchain)
             mp_err(ctx->log, "Failed to acquire a d3d11 libplacebo swap chain!\n");
+        ctx->owns_swapchain = ctx->swapchain != NULL;
     }
 #endif
 
@@ -189,6 +196,7 @@ bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth)
             .max_swapchain_depth = swapchain_depth,
             .framebuffer.flipped = gl->flipped,
         ));
+        ctx->owns_swapchain = ctx->swapchain != NULL;
     }
 #endif
 
@@ -319,24 +327,10 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
     if (!ctx)
         return;
 
-#if HAVE_METAL
-    if (ra_metal_ctx_get(ctx->ra_ctx))
-        // metal RA context handles pl cleanup by itself,
-        // skip common local clean-up.
-        goto skip_common_pl_cleanup;
-#endif
-
-#if HAVE_VULKAN
-    if (ra_vk_ctx_get(ctx->ra_ctx))
-        // vulkan RA context handles pl cleanup by itself,
-        // skip common local clean-up.
-        goto skip_common_pl_cleanup;
-#endif
-
-    if (ctx->swapchain)
+    if (ctx->owns_swapchain && ctx->swapchain)
         pl_swapchain_destroy(&ctx->swapchain);
 
-    if (ctx->gpu) {
+    if (ctx->owns_gpu && ctx->gpu) {
 #if HAVE_GL && defined(PL_HAVE_OPENGL)
         if (ra_is_gl(ctx->ra_ctx->ra)) {
             pl_opengl opengl = pl_opengl_get(ctx->gpu);
@@ -352,12 +346,8 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
 #endif
     }
 
-    if (ctx->pllog)
+    if (ctx->owns_pllog && ctx->pllog)
         pl_log_destroy(&ctx->pllog);
-
-#if HAVE_METAL || HAVE_VULKAN
-skip_common_pl_cleanup:
-#endif
 
     talloc_free(ctx);
     *ctxp = NULL;

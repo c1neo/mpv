@@ -32,6 +32,12 @@ struct gpu_ctx {
     pl_gpu gpu;
     pl_swapchain swapchain;
 
+    // Ownership of the libplacebo objects above. Contexts backed by an ra_ctx
+    // (Metal, Vulkan) borrow them from the ra_ctx, which destroys them.
+    bool owns_pllog;
+    bool owns_gpu;
+    bool owns_swapchain;
+
     void *priv;
 };
 

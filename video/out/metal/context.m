@@ -455,9 +455,10 @@ static void mac_metal_cleanup(struct ra_ctx *ctx)
     if (!p)
         return;
 
-    if (ctx->ra) {
+    if (p->mctx.gpu)
         pl_gpu_finish(p->mctx.gpu);
-        pl_swapchain_destroy(&p->mctx.swapchain);
+    pl_swapchain_destroy(&p->mctx.swapchain);
+    if (ctx->ra) {
         ctx->ra->fns->destroy(ctx->ra);
         ctx->ra = NULL;
     }
